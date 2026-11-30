@@ -1,0 +1,8 @@
+title: 海光模型量化笔记
+description: one-click-quant 架构、模型量化与推理优化
+lang: zh-CN
+markdown: kramdown
+kramdown:
+  input: GFM
+  syntax_highlighter_opts:
+    disable: true

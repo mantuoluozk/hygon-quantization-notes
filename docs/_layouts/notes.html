@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="description" content="{{ site.description | escape }}">
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="{{ '/assets/notes.css' | relative_url }}">
+  <script defer src="{{ '/assets/notes.js' | relative_url }}"></script>
+  <title>{{ page.title | escape }}</title>
+</head>
+<body>
+  <header class="sitebar">
+    <div class="sitebar-inner">
+      <a class="book-name" href="{{ '/' | relative_url }}">海光模型量化笔记</a>
+      <nav aria-label="站点导航">
+        <a href="{{ '/#architecture' | relative_url }}">模型图解</a>
+        <a href="https://github.com/mantuoluozk/hygon-quantization-notes">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+  <div class="book">
+    <aside class="sidebar" aria-label="文档目录">
+      <nav>
+        <p>目录</p>
+        <ol>
+          <li><a href="#principles">量化原理</a></li>
+          <li><a href="#repository">仓库结构与执行路径</a></li>
+          <li><a href="#model-quantization">公开模型量化方案</a>
+            <ul><li><a href="#architecture">模型架构图解</a></li></ul>
+          </li>
+          <li><a href="#new-model">新模型的量化接入</a></li>
+          <li><a href="#performance">推理性能优化</a></li>
+        </ol>
+      </nav>
+    </aside>
+    <main id="content">
+      <article>{{ content }}</article>
+      <footer class="source-link">
+        <a href="https://github.com/mantuoluozk/hygon-quantization-notes/blob/main/docs/index.md">Markdown 原文 ↗</a>
+        <a href="{{ '/architecture/' | relative_url }}">独立架构图 ↗</a>
+      </footer>
+    </main>
+  </div>
+</body>
+</html>
