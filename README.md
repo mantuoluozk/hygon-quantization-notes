@@ -1,9 +1,9 @@
 # 海光 one-click-quant 技术笔记
 
-以公开模型配置和海光 one-click-quant 源码为依据，记录量化原理、模型的选层与转换流程，以及新模型的接入和推理性能验证。架构图覆盖七个模型族。
+以公开模型配置和海光 [`HYGON-AI/one-click-quant`](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49)（基线 `main@9171d1f`）源码为依据，梳理大模型量化原理、低比特打包契约、七大模型族的选层实践与工程约束、新模型接入核验及推理性能优化。
 
 - [在线文档](https://mantuoluozk.github.io/hygon-quantization-notes/)
 - [Markdown 正文](docs/index.md)
-- [交互式架构图](https://mantuoluozk.github.io/hygon-quantization-notes/architecture/)
+- [独立交互式架构图](https://mantuoluozk.github.io/hygon-quantization-notes/architecture/)
 
-正文在 `docs/index.md` 维护，GitHub Pages 从 `main` 分支的 `/docs` 构建。模型图数据和独立图解在 `docs/architecture/index.html`，文章内嵌与独立页面共用该文件。
+正文在 `docs/index.md` 维护，采用类 VitePress / Mintlify 极简文档风格，支持深浅主题切换、`Ctrl+K` 站内搜索、KaTeX 公式排版、模型矩阵筛选与带 CLI 开关联动模拟的交互式架构图。GitHub Pages 直接从 `main` 分支的 `/docs` 构建，无需额外构建步骤。

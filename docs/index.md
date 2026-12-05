@@ -3,353 +3,956 @@ layout: notes
 title: 海光 one-click-quant 技术笔记
 ---
 
-# 海光 one-click-quant 架构、模型量化与推理优化
-
-2026-11-30 · 源码基线 `HYGON-AI/one-click-quant:main@9171d1f`
+<header class="doc-intro">
+  <p class="doc-eyebrow">HYGON-AI / one-click-quant · main@9171d1f</p>
+  <h1>海光 one-click-quant 架构、模型量化与推理优化</h1>
+  <p class="doc-lead">
+    本文先从零梳理大模型量化的完整原理（权重/激活/KV、数值编码、粒度、离群值与主流算法），再以海光开源工具 <code>one-click-quant</code> 源码为基线，拆解执行路径、七大模型族选层实战、新模型接入核验与推理性能优化。
+  </p>
+  <div class="doc-meta-bar">
+    <span>更新：2026-12</span>
+    <span>覆盖：零基础量化原理 · 7 大模型族实战</span>
+    <a href="#architecture">交互式架构图 →</a>
+    <a href="https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49" target="_blank" rel="noopener noreferrer">固定源码快照 ↗</a>
+  </div>
+</header>
 
 <span class="section-anchor" id="principles"></span>
 
 ## 1. 量化原理
 
-### 1.1 对称量化与非对称量化
+### 1.1 什么是模型量化？先分清权重、激活与 KV Cache
 
-整数量化将浮点值映射到有限的整数码值。**scale** `s` 是相邻整数码值之间的浮点间隔，**零点** `z` 是浮点数 0 对应的整数码值。反量化得到原值的近似值。
+大语言模型本质上是一个由几十亿到上万亿个小数（参数）组成的巨型矩阵计算网络。训练完成后，这些小数通常以 **16 位浮点数（BF16 或 FP16，每个数占 2 字节）** 存盘。
 
-```text
-量化：     q = clip(round(x / s) + z, qmin, qmax)
-反量化：   x_hat = (q - z) × s
-```
+**量化（Quantization）**做的事情非常直白：把原本用 16 位高精度小数表示的数字，改用 **8 位（1 字节）甚至 4 位（0.5 字节）** 的低精度数字来近似表示。就像把一张无损高清图压缩成体积小 2～4 倍但肉眼几乎看不出差别的格式——用极小的精度损失，换取显存占用大幅下降和推理加速。
 
-- **对称量化**以浮点 0 为中心，常见有符号表示的零点为 0。一种常用方法是将这一组数的最大绝对值除以正侧量化上限得到 scale，再把缩放后的值取到最近的整数。这种取整方法称为 **RTN（Round to Nearest）**。例如，对称 INT8 可使用 `[-127, 127]`，INT4 的正侧上限为 7，负侧裁剪范围以脚本实现为准。
-- **非对称量化**允许零点偏移。典型 min/max 实现使用 `s = (xmax - xmin) / (qmax - qmin)`，再将 `round(qmin - xmin / s)` 裁剪到整数范围作为零点。它可以更加充分地利用偏向某一侧的数据区间，需要加载器和算子支持对应的零点表示。[整数仿射量化](https://arxiv.org/abs/1712.05877)
+要看懂所有量化术语（比如 `W4A8`、`W8A8`），必须先分清大模型推理时的**三个核心对象**：
 
-以 `[-1, 0, 4]` 为例，对称 INT4 取 `s = 4/7`、`z = 0`，-1 量化为 -2，反量化约为 -1.14。若用非对称 4 位整数 `[0, 15]`，则 `s = 1/3`、`z = 3`，三个值分别映射到 `[0, 3, 15]`，反量化可恢复这组示例值。实际误差取决于整组数据的分布和裁剪范围。
+- **权重（Weights，简称 `W`）**：模型训练完成后固定保存在磁盘里的参数矩阵。它们在推理期间**不会随用户输入改变**，因此可以提前离线压缩好。
+- **激活（Activations，简称 `A`）**：你输入一段提示词（Prompt）后，数据流经每一层神经网络时实时算出来的中间向量。每次输入内容不同，激活值也**实时变化**。
+- **KV Cache（键值缓存）**：模型逐字生成回答时，为了不必每生成一个新字就重算前面所有字的注意力，把历史 token 的 Key 和 Value 向量缓存在显存里。对话越长、并发越高，KV Cache 占用的显存越大。
 
-**存储布局需单独核对。** 某些脚本把有符号 INT4 加一个固定偏置再写入无符号 nibble，以便打包。解包时扣回偏置，底层量化仍可以是对称的。判断量化方式时，以 scale、有效零点和解码规则为准。
+<div class="visual-card">
+  <div class="visual-card-head">
+    <strong>直观图解：一次大模型推理中，权重 (W)、激活 (A) 与 KV Cache 各自在哪里</strong>
+    <span>理解 W4A8 / W8A8 / KV 量化分别压的是哪一部分</span>
+  </div>
+  <div class="visual-card-body">
+    <svg viewBox="0 0 860 205" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Transformer 推理中权重、激活与 KV Cache 位置示意图">
+      <defs>
+        <marker id="arw1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717a"/>
+        </marker>
+      </defs>
+      <style>
+        .t-h{font:600 12px "Inter","PingFang SC",sans-serif;fill:var(--text-1,#18181b)}
+        .t-s{font:500 11px "Inter","PingFang SC",sans-serif;fill:var(--text-3,#71717a)}
+        .t-m{font:600 11px "JetBrains Mono",Consolas,monospace}
+        .box{fill:var(--bg,#fff);stroke:var(--border-strong,#d1d5db);stroke-width:1.2;rx:6}
+        .box-w{fill:var(--int4-bg,#fef3c7);stroke:var(--border,#e5e7eb);stroke-width:1.2;rx:6}
+        .box-a{fill:var(--int8-bg,#ccfbf1);stroke:var(--border,#e5e7eb);stroke-width:1.2;rx:6}
+        .box-kv{fill:var(--fp8-bg,#dbeafe);stroke:var(--border,#e5e7eb);stroke-width:1.2;rx:6}
+        .edge{stroke:#9ca3af;stroke-width:1.3;fill:none;marker-end:url(#arw1)}
+      </style>
+      <!-- Input Activation -->
+      <rect x="12" y="52" width="132" height="58" class="box-a"/>
+      <text x="78" y="75" text-anchor="middle" class="t-m" fill="var(--int8-fg,#0f766e)">激活 A (实时输入)</text>
+      <text x="78" y="95" text-anchor="middle" class="t-s">随当前文本动态变化</text>
 
-### 1.2 量化粒度
+      <path d="M144 81 H182" class="edge"/>
 
-| 粒度 | scale 共享范围 | 对权重或激活的影响 |
+      <!-- Linear / Attention Compute -->
+      <rect x="186" y="34" width="212" height="94" class="box"/>
+      <text x="292" y="57" text-anchor="middle" class="t-h">矩阵乘计算：Y = A × W</text>
+      <rect x="202" y="68" width="180" height="46" class="box-w"/>
+      <text x="292" y="88" text-anchor="middle" class="t-m" fill="var(--int4-fg,#92400e)">权重 W (固定存盘)</text>
+      <text x="292" y="104" text-anchor="middle" class="t-s">可离线压成 INT4 / INT8 / FP8</text>
+
+      <!-- KV Cache branch -->
+      <path d="M292 128 V152" class="edge"/>
+      <rect x="176" y="156" width="232" height="38" class="box-kv"/>
+      <text x="292" y="179" text-anchor="middle" class="t-m" fill="var(--fp8-fg,#1d4ed8)">KV Cache · 缓存历史记忆 (独立精度)</text>
+
+      <!-- Middle Activation -->
+      <path d="M398 81 H442" class="edge"/>
+      <rect x="446" y="52" width="136" height="58" class="box-a"/>
+      <text x="514" y="75" text-anchor="middle" class="t-m" fill="var(--int8-fg,#0f766e)">中间激活 A'</text>
+      <text x="514" y="95" text-anchor="middle" class="t-s">进入下一层 FFN / MoE</text>
+
+      <!-- FFN / MoE -->
+      <path d="M582 81 H618" class="edge"/>
+      <rect x="622" y="34" width="224" height="94" class="box"/>
+      <text x="734" y="57" text-anchor="middle" class="t-h">FFN / MoE 专家层</text>
+      <rect x="638" y="68" width="192" height="46" class="box-w"/>
+      <text x="734" y="88" text-anchor="middle" class="t-m" fill="var(--int4-fg,#92400e)">专家权重 W (占全模 90%+)</text>
+      <text x="734" y="104" text-anchor="middle" class="t-s">压缩收益最大，首选 INT4</text>
+
+      <!-- Bottom takeaway -->
+      <text x="12" y="182" class="t-s">W4A8 含义：权重 W 离线存 4-bit</text>
+      <text x="446" y="182" class="t-s">激活 A 在算矩阵乘前动态量化成 8-bit · KV Cache 精度单独配置</text>
+    </svg>
+  </div>
+</div>
+
+#### 为什么要量化？算清显存与速度两笔账
+
+大模型推理分为两个截然不同的阶段，量化对它们的帮助各不相同：
+
+1. **Prefill 阶段（读入整段提示词，决定首字延迟 TTFT）**：一次并行处理成百上千个输入 token，属于**计算密集型（Compute-Bound）**。此时只有把权重和激活都量化到低比特（如 `W8A8`、`W4A8`）并命中硬件低比特矩阵乘单元，才能显著加速。
+2. **Decode 阶段（逐字往外吐答案，决定每字延迟 TPOT）**：每吐出 1 个新字，计算量很小，但显卡必须把整批激活的权重从显存（HBM）搬运到计算核心里读一遍，属于**显存带宽受限（Memory-Bandwidth Bound）**。把权重从 16-bit 压到 4-bit，需要搬运的数据量直降近 4 倍，同时腾出巨量显存给 KV Cache 支持更长上下文与更高并发。
+
+下面按“每参数字节数（含约 2%～3% scale 与保留层开销）”算一笔直观的纯权重显存账：
+
+| 模型规模参考 | BF16 (16-bit) 纯权重 | W8A8 (8-bit) 纯权重 | 混合 W4A8（94% 专家 4-bit + 其余 8-bit） | 相对 BF16 体积 |
+| --- | --- | --- | --- | --- |
+| **70B 稠密模型** | ~140 GB | ~74 GB | ~40 GB（整网 4-bit 估算） | ~29% |
+| **~397B 大 MoE**（如 Qwen3.5） | ~794 GB | ~417 GB | **~232 GB** | ~29% |
+| **~671B 大 MoE**（如 DeepSeek-V3） | ~1,342 GB | ~704 GB | **~388 GB** | ~29% |
+
+> 实际部署卡数除纯权重外，还须为 KV Cache 池和运行时激活缓冲预留显存。例如 671B BF16 模型单是权重就需要超过 20 张 64GB 显存卡，而压成混合 W4A8 后 8 卡即可轻松装载并留出充足 KV 空间。
+
+---
+
+### 1.2 整数量化怎么算？对称、非对称与裁剪搜索
+
+理解量化公式最好的办法，是先用三个最简单的数 `[-1, 0, 4]` 手算一遍，把它们压缩进 **4 位整数**（4 个二进制位一共只能表示 16 个不同的整数）：
+
+- **方法一：对称量化（以 0 为中心，码值用 `[-7, 7]`）**
+  1. **找步长（scale `s`）**：看这组数离 0 最远的是 `4`，正侧最大整数刻度是 `7`，所以每格步长 `s = 4 / 7 ≈ 0.5714`。
+  2. **除以步长并四舍五入取整**：`-1 / 0.5714 ≈ -1.75 → -2`；`0 → 0`；`4 / 0.5714 = 7 → 7`。这种直接就近取整的做法称为 **RTN（Round to Nearest）**。
+  3. **用的时候乘回步长（反量化）**：`-2 × 0.5714 ≈ -1.143`、`0`、`4`。可以看到 `-1` 产生了 `0.143` 的误差，而且负半轴 `[-7, -3]` 的整数刻度完全没用到。
+- **方法二：非对称量化（把 `[0, 15]` 全部铺在 `[-1, 4]` 区间上）**
+  1. **找步长 `s`**：总跨度 `4 - (-1) = 5`，分给 15 个间隔，每格步长 `s = 5 / 15 = 1/3`。
+  2. **定零点（zero-point `z`）**：看看浮点 `0` 落在第几格——距离最小值 `-1` 有 3 格，所以零点 `z = 3`。
+  3. **映射与还原**：`[-1, 0, 4]` 精准映射到 `[0, 3, 15]`，反量化 `(q - z) × s` 得到精确的 `[-1, 0, 4]`，零误差！
+
+把上面的手算过程写成通用数学公式，就是标准的**整数仿射量化**：
+
+<div class="formula-card">
+  <div class="formula-body">
+    $$q = \mathrm{clip}\!\left(\mathrm{round}\!\left(\frac{x}{s}\right) + z,\; q_{\min},\; q_{\max}\right), \qquad \hat{x} = (q - z)\cdot s$$
+  </div>
+  <div class="formula-foot">
+    <span><strong>对称量化：</strong> \(z = 0\)，常用 \(s = \frac{\max(|x|)}{q_{\max}}\)（INT8 取 \(127\)，INT4 取 \(7\)），矩阵乘中无零点交叉项，计算最快。</span>
+    <span><strong>非对称量化：</strong> \(s = \frac{x_{\max} - x_{\min}}{q_{\max} - q_{\min}}\)，\(z = \mathrm{clip}\!\left(\mathrm{round}\!\left(q_{\min} - \frac{x_{\min}}{s}\right), q_{\min}, q_{\max}\right)\)，更贴合偏态分布，但需算子显式支持零点补偿。</span>
+  </div>
+</div>
+
+> 大模型权重大多近似以 `0` 为中心对称分布，且对称量化在硬件矩阵乘中省去了零点交叉项 `z · Σaᵢ`，因此本仓 W8A8 / W4A8 权重绝大多数采用**对称量化**。[整数仿射量化论文](https://arxiv.org/abs/1712.05877)
+
+#### 舍入误差 vs 裁剪误差：为什么“适当截断极值”反而更准？
+
+可以把量化想象成**给夜景拍照定曝光**：如果画面里绝大多数物体亮度在 `0～1`，偏偏角落有一盏亮度为 `10` 的路灯。若强行把标尺拉到 `10`（纯 `absmax` RTN），标尺刻度会变得极粗，所有普通物体都会糊成一团（**舍入误差**暴增）。相反，如果我们把标尺主动缩到 `r · absmax`（比如 `r = 0.85`），虽然那盏路灯会过曝截断（引入少量**裁剪误差**），但整张画面的平均误差（MSE）却大幅下降。
+
+仓库中 **MiniMax-M3.1** 的 [`quantize_minimax_m31_native.py`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py) 正是这一思想的典型落地：在 FP64 下对 17 个裁剪比例（`0.98 → 0.40`）逐通道搜索最小 MSE，再执行两轮最小二乘闭式精修：
+
+<div class="formula-card">
+  <div class="formula-body">
+    $$s^* = \arg\min_{s} \sum_{i} (q_i \cdot s - w_i)^2 = \frac{\sum_{i} w_i \, q_i}{\sum_{i} q_i^2}$$
+  </div>
+  <div class="formula-foot">
+    <span>先固定搜索得到的整数码 \(q_i\) 求最优步长 \(s^*\)，再重算 \(q_i\) 迭代两轮；用 FP64 保证 CPU 与 HCU 跨设备数值一致。</span>
+  </div>
+</div>
+
+<div class="callout">
+  <div class="callout-title">工程细节 · Scale 落盘前预舍入（GLM-5.3）</div>
+  <p>如果离线脚本先用 <code>FP32 scale</code> 量化权重，写盘时再转成 <code>BF16 scale</code>，线上反量化读到的是舍入后的 <code>BF16</code> 值，两者并不一致。<code>quantize_glm5_3_int4_channel.py</code> 在量化权重之前即先把 <code>scale</code> 舍入到 <code>BF16</code>，确保离线与线上位级完全对齐。</p>
+</div>
+
+---
+
+### 1.3 整数与浮点格式全景：BF16、FP8、INT8、INT4、MXFP4、NVFP4
+
+初学者常问：**同样是 8 位或 4 位，INT8 和 FP8、INT4 和 FP4 到底有什么区别？**
+
+- **整数（INT8 / INT4）是“等距标尺”**：相邻两个可表示数字的间隔全程相等。实现简单、硬件通用性强，但如果数据里偶尔出现极大值，等距标尺很难兼顾大数和小数。
+- **浮点数（BF16 / FP8 / FP4）是“变速标尺”**：由 `符号位 S + 指数位 E（管数量级范围）+ 尾数位 M（管局部精度）` 组成。它在 `0` 附近刻度非常密集，离 `0` 越远刻度越疏——例如 4 位浮点 **E2M1** 的正数刻度是 `{0, 0.5, 1, 1.5, 2, 3, 4, 6}`。因为神经网络权重大多集中在 `0` 附近、少数分布在尾部，非均匀浮点往往比同位宽整数更贴合权重分布，但需要对应硬件或解码逻辑支持。
+
+| 数据格式 | 数值编码结构 | 典型 Scale 编码与粒度 | 在本仓常见角色 |
+| --- | --- | --- | --- |
+| <span class="badge badge-bf16">BF16</span> | `1S + 8E + 7M`（范围同 FP32，精度略低于 FP16） | 无 | 浮点基线、Norm、Router、LM Head 等保留层 |
+| <span class="badge badge-fp8">FP8 E4M3FN</span> | `1S + 4E + 3M`，最大值 `448`，无 Inf | 源常用二维块 `128×128` 或 `32×32 (ue8m0)`；目标常用 Per-channel | DeepSeek-V3/V4.1、GLM-5.3-Flash、MiMo 源或目标 |
+| <span class="badge badge-int8">INT8</span> | 有符号等距整数 `[-127, 127]` | Per-output-channel FP32 `weight_scale [N, 1]` | 共享专家、Dense MLP、指定 Attention 投影 |
+| <span class="badge badge-fp4">MXFP4</span> | 4-bit 浮点 **E2M1**，每 2 个值打包进 1 字节 `uint8`（低 4 位在前） | 每 32 个元素共享 1 字节 **E8M0** 纯指数（<code>s = 2<sup>val−127</sup></code>） | DeepSeek-V4.1、Kimi-K3、MiMo-V2.6 源专家；MiniMax H3 目标 |
+| <span class="badge badge-fp4">NVFP4</span> | 4-bit 浮点 **E2M1**，打包进 `uint8` | 双层缩放：每 16 元素 1 个 FP8 E4M3 scale + 整张量 FP32 global scale | MiniMax-M3.1、Qwen3.8 源专家（4 个关联键名后缀） |
+| <span class="badge badge-int4">INT4 契约 A</span> | **compressed-tensors (`pack-quantized`)**：`q ∈ [-8,7]` 加偏置 `+8` 转无符号，**8 个值打入 1 个 `int32`** | `s = absmax / 7`（`bf16`/`fp32`）；含 `.weight_packed` / `.weight_scale` / `.weight_shape` | GLM-5.3 / Flash、DeepSeek-V4.1、Hy4、MiMo-V2.6 RTN |
+| <span class="badge badge-int4">INT4 契约 B</span> | **SlimQuant (`nibble-pair`)**：`(q_even << 4) | q_odd`，**2 个值打入 1 个 `int8`** | **<code>s = (absmax / 7) / 16</code>**（FP32），`/16` 抵消算子解包到 INT8 高 4 位的 `×16` | `slimquant_ptq`、Kimi-K3、MiniMax-M3.1、Qwen3.8 混合版 |
+
+> **为什么 INT4 要“打包”？** PyTorch 与常规硬件最小存储单位是 1 字节（8-bit），没有原生 4-bit 张量类型，所以必须把 2 个 4-bit 塞进 1 个 `int8`（SlimQuant），或者把 8 个 4-bit 塞进 1 个 `int32`（compressed-tensors）。判断量化方式时不能只看文件里存的 `uint8`/`int32`，而必须核对打包契约与解包规则。
+
+<div class="visual-card">
+  <div class="visual-card-head">
+    <strong>位布局图解：低比特浮点格式与仓库两套 INT4 打包契约</strong>
+    <span>源码实证：GLM-5.3 / Hy4 (契约 A) vs Kimi-K3 / MiniMax-M3.1 (契约 B)</span>
+  </div>
+  <div class="visual-card-body">
+    <svg viewBox="0 0 860 296" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="低比特浮点格式与两套 INT4 打包契约位布局图">
+      <style>
+        .lbl{font:600 12px "Inter","PingFang SC",sans-serif;fill:var(--text-1,#18181b)}
+        .sub{font:500 11px "JetBrains Mono",Consolas,monospace;fill:var(--text-3,#71717a)}
+        .bit{font:600 11px "JetBrains Mono",Consolas,monospace;text-anchor:middle}
+      </style>
+      <text x="8" y="20" class="lbl">1. 低比特浮点格式（非均匀刻度，零点附近分辨率更高）</text>
+      <text x="8" y="48" class="sub">BF16 (16b)</text>
+      <rect x="116" y="33" width="26" height="22" rx="4" fill="var(--bf16-bg,#f4f4f5)" stroke="var(--border-strong,#d1d5db)"/><text x="129" y="48" class="bit" fill="var(--bf16-fg,#52525b)">1S</text>
+      <rect x="145" y="33" width="114" height="22" rx="4" fill="var(--fp8-bg,#dbeafe)" stroke="var(--border,#e5e7eb)"/><text x="202" y="48" class="bit" fill="var(--fp8-fg,#1d4ed8)">8-bit Exponent</text>
+      <rect x="262" y="33" width="98" height="22" rx="4" fill="var(--int8-bg,#ccfbf1)" stroke="var(--border,#e5e7eb)"/><text x="311" y="48" class="bit" fill="var(--int8-fg,#0f766e)">7-bit Mantissa</text>
+
+      <text x="394" y="48" class="sub">FP8 E4M3FN</text>
+      <rect x="486" y="33" width="24" height="22" rx="4" fill="var(--bf16-bg,#f4f4f5)" stroke="var(--border-strong,#d1d5db)"/><text x="498" y="48" class="bit" fill="var(--bf16-fg,#52525b)">1S</text>
+      <rect x="513" y="33" width="66" height="22" rx="4" fill="var(--fp8-bg,#dbeafe)" stroke="var(--border,#e5e7eb)"/><text x="546" y="48" class="bit" fill="var(--fp8-fg,#1d4ed8)">4E (bias7)</text>
+      <rect x="582" y="33" width="46" height="22" rx="4" fill="var(--int8-bg,#ccfbf1)" stroke="var(--border,#e5e7eb)"/><text x="605" y="48" class="bit" fill="var(--int8-fg,#0f766e)">3M</text>
+      <text x="640" y="48" class="sub">max = 448</text>
+
+      <text x="8" y="82" class="sub">MXFP4 (u8)</text>
+      <rect x="116" y="67" width="106" height="22" rx="4" fill="var(--fp4-bg,#ede9fe)" stroke="var(--border,#e5e7eb)"/><text x="169" y="82" class="bit" fill="var(--fp4-fg,#6d28d9)">High: w[2i+1]</text>
+      <rect x="226" y="67" width="100" height="22" rx="4" fill="var(--fp4-bg,#ede9fe)" stroke="var(--border-strong,#d1d5db)"/><text x="276" y="82" class="bit" fill="var(--fp4-fg,#6d28d9)">Low: w[2i]</text>
+      <text x="338" y="82" class="sub">+ 每32元素共享 E8M0: s=2^(val-127) · E2M1={±0,0.5,1,1.5,2,3,4,6}</text>
+
+      <line x1="8" y1="104" x2="852" y2="104" stroke="var(--border,#e5e7eb)"/>
+
+      <text x="8" y="128" class="lbl">2. INT4 契约 A：compressed-tensors pack-quantized（int32 8-in-1，升序 nibble，+8 偏置）</text>
+      <text x="8" y="156" class="sub">int32 [N, K/8]</text>
+      <g transform="translate(116,140)">
+        <rect x="0"   y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/><text x="41"  y="17" class="bit" fill="var(--int4-fg,#92400e)">b31..28 q7+8</text>
+        <rect x="85"  y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/><text x="126" y="17" class="bit" fill="var(--int4-fg,#92400e)">b27..24 q6+8</text>
+        <rect x="170" y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/><text x="211" y="17" class="bit" fill="var(--int4-fg,#92400e)">b23..20 q5+8</text>
+        <rect x="255" y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/><text x="296" y="17" class="bit" fill="var(--int4-fg,#92400e)">b19..16 q4+8</text>
+        <rect x="340" y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/><text x="381" y="17" class="bit" fill="var(--int4-fg,#92400e)">b15..12 q3+8</text>
+        <rect x="425" y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/><text x="466" y="17" class="bit" fill="var(--int4-fg,#92400e)">b11..8  q2+8</text>
+        <rect x="510" y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/><text x="551" y="17" class="bit" fill="var(--int4-fg,#92400e)">b7..4   q1+8</text>
+        <rect x="595" y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border-strong,#d1d5db)"/><text x="636" y="17" class="bit" fill="var(--int4-fg,#92400e)">b3..0   q0+8</text>
+      </g>
+      <text x="116" y="182" class="sub">键名：.weight_packed (int32) + .weight_scale (s = absmax/7) + .weight_shape (int64) · 有效零点仍为 0</text>
+
+      <line x1="8" y1="198" x2="852" y2="198" stroke="var(--border,#e5e7eb)"/>
+
+      <text x="8" y="222" class="lbl">3. INT4 契约 B：SlimQuant nibble-pair（int8 2-in-1，偶数 K 在高 4 位，scale 预除 16）</text>
+      <text x="8" y="250" class="sub">int8 [N, K/2]</text>
+      <g transform="translate(116,234)">
+        <rect x="0"   y="0" width="164" height="26" rx="4" fill="var(--int8-bg,#ccfbf1)" stroke="var(--border-strong,#d1d5db)"/><text x="82"  y="17" class="bit" fill="var(--int8-fg,#0f766e)">bits 7..4 : q_even &amp; 0xF</text>
+        <rect x="170" y="0" width="164" height="26" rx="4" fill="var(--int8-bg,#ccfbf1)" stroke="var(--border,#e5e7eb)"/><text x="252" y="17" class="bit" fill="var(--int8-fg,#0f766e)">bits 3..0 : q_odd &amp; 0xF</text>
+        <rect x="348" y="0" width="329" height="26" rx="4" fill="var(--bg-soft,#f6f6f7)" stroke="var(--border-strong,#d1d5db)"/><text x="512" y="17" class="bit" fill="var(--text-1,#18181b)">weight_scale = (absmax / 7) / 16</text>
+      </g>
+      <text x="116" y="276" class="sub">键名：.weight (int8 [N, K/2]) + .weight_scale (fp32 [N, 1]) · 混用契约 A/B 会导致解包错位或缩放差 16 倍</text>
+    </svg>
+  </div>
+</div>
+
+<div class="callout danger">
+  <div class="callout-title">高频陷阱 · MXFP4 E8M0 解码不可重复减 2</div>
+  <p><code>kimi_k3_mxfp4_to_int4.py</code> 源码专门提醒：MXFP4 存储的 E8M0 字节已直接代表反量化指数 \(s = 2^{\text{val} - 127}\)。FP4 范围对齐只在源权重生成 scale 时执行一次，离线解码还原 FP32 时若再减 2，会导致权重整体缩小 4 倍。</p>
+</div>
+
+---
+
+### 1.4 量化粒度、静态/动态与常见方案
+
+**量化粒度（Granularity）**解决的是“**多少个数字共用同一把 scale 标尺**”的问题。标尺分得越细，精度越高，但额外存储和读取 scale 的开销也越大：
+
+| 粒度 | 通俗理解（谁共用一把尺子） | 精度与工程权衡 |
 | --- | --- | --- |
-| Per-tensor | 整个张量共用一组参数 | 元数据少。少量离群值可能放大整个张量的步长。 |
-| Per-channel | 权重矩阵 `[输出通道, 输入通道]` 通常每个输出通道一组参数 | 各输出通道可使用不同范围。读代码时核对实际归约轴。 |
-| Per-group | 一个输出通道沿输入维度切成若干组，每组单独确定范围 | 同一行的局部范围可单独适配，scale 数量和算子布局约束相应增加。 |
-| Per-block | 按规定的块形状共享 scale。例如二维权重按行、列分块 | 解码依赖块大小、轴顺序和 scale 编码。最后一块可以不足整块。 |
-| Per-token | 每个 token 的激活向量有独立 scale | 常用于动态激活量化，需要计入运行时求 scale 和转换开销。 |
+| **Per-tensor（逐张量）** | 整张大矩阵共用 1 把尺子 | 额外元数据最少，但哪怕 1 个异常值也会拉坏整张矩阵的精度（PLE ngram 表有时采用此粒度）。 |
+| **Per-channel（逐通道）** | 权重 `[输出通道, 输入通道]` 每一行各配 1 把尺子 | **海光 W8A8 / W4A8 最常用粒度**。不同输出神经元互不干扰，且最容易融合进矩阵乘后处理。 |
+| **Per-group（逐组）** | 把每一行再切成每 128 或 32 个数一小段，每段 1 把尺子 | 局部自适应更强、精度更高（常见于 W4A16 或部分 W4A8），但 scale 数量与算子约束增加。 |
+| **Per-block（逐块）** | 把二维矩阵切成 `128×128` 或 `32×32` 的小方格，每格 1 把尺子 | DeepSeek 与 GLM-5.3-Flash 官方 FP8/FP4 源权重常用。转 channel 时须先还原浮点再重算。 |
+| **Per-token（逐词元）** | 推理时每个输入 token 实时现场量 1 把尺子 | 动态激活量化标配，互不影响不同 token 间的数值波动；须关注求 max 是否与上游算子融合。 |
 
-源格式和目标格式的 scale 各自独立。将 **block FP8 转成 channel INT8** 时，先用源块 scale 还原近似浮点权重，再按目标输出通道计算新 scale。源 FP8 和 FP4 码值还需按具体浮点编码解释。它们与 INT8、INT4 的定步长整数网格有不同的数值含义。[分块权重转通道权重的模板](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/w8a8_block_cast_channel.py)
+**常见 W/A 精度组合与静态/动态概念：**
 
-### 1.3 权重、激活与 scale 计算时机
+- **静态（Static）**指 scale 提前算好固定存盘（权重量化都是静态的；激活也可以用样本提前估算固定 scale）。
+- **动态（Dynamic）**指推理时按当前实际输入的激活向量现场求 scale（如逐 token 动态 INT8）。动态比静态精度更稳，代价是增加一点在线求 max 与转换耗时。
 
-`W` 表示权重，`A` 表示激活。位宽之外，还需要确认是 INT 还是 FP。
+| 方案 | 权重 `W` | 运行时激活 `A` | 一句话定位 |
+| --- | --- | --- | --- |
+| <span class="badge badge-int4">INT4 W4A16</span> | 离线 INT4 权重 + scale | 保持 `BF16` / `FP16` | **只压权重**：省显存、加速 Decode 读权重；Prefill 仍按浮点算。 |
+| <span class="badge badge-int4">INT4 W4A8</span> | 离线逐通道 INT4 + scale | 动态逐 token `INT8` | **本仓大 MoE 主力**：既有 4-bit 显存压缩，又能吃 INT8 矩阵算力。 |
+| <span class="badge badge-int8">INT8 W8A8</span> | 离线逐通道 INT8 + scale | 动态或静态 `INT8` | **稳妥高精度低比特**：适合共享专家、Dense MLP、敏感 Attention 与通用模型。 |
+| <span class="badge badge-fp8">FP8 W8A8</span> | 离线 FP8 E4M3 + scale | 动态或分块 `FP8` | 保留浮点动态范围，对离群值更宽容；需确认卡型原生支持 FP8 算子。 |
+| <span class="badge badge-fp4">MXFP4 W4A4</span> | 4-bit E2M1 + E8M0 scale | MXFP4 激活 | 前沿低比特路径（如 MiniMax H3 扩散模型示例）。 |
 
-| 方案 | 权重 | 进入目标算子的激活 |
-| --- | --- | --- |
-| INT4 W4A16 | 离线生成 INT4 权重及 scale | BF16/FP16 |
-| INT4 W4A8 | 离线生成 INT4 权重及 scale | 本仓常见实现为动态逐 token INT8 |
-| INT8 W8A8 | 离线生成 INT8 权重及 scale | INT8，具体粒度和动态策略由方案决定 |
-| FP8 W8A8 | 离线生成 FP8 权重及 scale | FP8，具体数据类型与粒度由方案决定 |
+> **如何读懂一句完整的量化描述？** 以“**逐输出通道、对称、RTN、INT4 W4A8**”为例，它其实只是把四个独立维度拼在一起：scale 粒度（逐输出通道）+ 零点规则（对称 `z=0`）+ 选值算法（直接取整 RTN）+ 权重与激活位宽（权重 INT4、激活 INT8）。
 
-**静态**表示 scale 提前计算并固定，权重量化通常采用这种方式。静态激活量化也可以通过校准样本预先估计 scale。**动态**表示推理时按当前输入计算 scale，例如逐 token INT8。是否动态与是否对称属于独立配置。KV cache 的精度也需要单独登记。
+---
 
-### 1.4 量化算法与校准
+### 1.5 为什么会掉点？离群值、PTQ/QAT 与主流算法
 
-这些算法的区别在于如何选择或改善量化后的数值。它们可以导出相同位宽，实际误差、scale 粒度和算子适配情况仍需分别核对。
+按介入阶段分，量化有两条路线：**QAT（量化感知训练）**在模型训练阶段就模拟量化误差，精度上限高但训练成本极贵；**PTQ（训练后量化）**直接拿训练好的模型离线压缩，几分钟到几小时就能完成，是 `one-click-quant` 的核心路线。部分 PTQ 方法会拿几百条代表性文本跑一遍前向来观察激活分布，这批文本叫做**校准集（Calibration Dataset）**。
 
-| 方法 | 原理 | 输入数据与验证重点 |
-| --- | --- | --- |
-| **RTN（Round to Nearest，取最近整数）** | 确定 scale 后直接取最近整数码值。最大绝对值（max-abs）是常见的 scale 选法。 | 直接处理权重通常不需校准数据。检查离群值、裁剪范围和敏感层。 |
-| **GPTQ** | 利用校准输入估计近似二阶信息，量化时补偿对层输出影响较大的误差。 | 需要代表性校准样本。固定目标格式后与 RTN 比较精度，并验证打包路径。 [GPTQ 论文](https://arxiv.org/abs/2210.17323) |
-| **AWQ** | 用激活统计识别重要通道，通过等价缩放调节权重量化误差。 | 检查校准分布、缩放折叠方式和目标权重格式。 [AWQ 论文](https://arxiv.org/abs/2306.00978) |
-| **SmoothQuant** | 在激活与相邻权重之间进行等价缩放，将部分激活量化难度转移到权重。 | 适用于激活离群值明显的场景。验证变换后的浮点输出，再验证 W8A8 结果。 [SmoothQuant 论文](https://arxiv.org/abs/2211.10438) |
+#### 为什么大模型量化常常“一压就掉点”？
 
-例如，“**逐输出通道、对称、RTN、INT4 W4A8**”分别描述 scale 共享范围、零点表示、权重量化算法，以及权重和激活的目标精度。后续模型对照沿用这些维度。
+研究者发现，大模型激活值里存在一种奇特的**激活离群值（Activation Outliers）**现象：在几千个隐藏维度里，绝大多数通道的数值都在 `[-1, 1]` 之间，但有极少数固定通道的数值高达 `50～100`！如果直接对整条向量做低比特量化，这几个“巨人通道”会把标尺 `scale` 撑大几十倍，导致其余 99% 的正常数值全被压扁成 `0`，模型输出瞬间胡言乱语。
+
+<div class="visual-card">
+  <div class="visual-card-head">
+    <strong>直观图解：激活离群值如何破坏量化，以及 SmoothQuant 如何“搬运难度”</strong>
+    <span>左：激活有极高尖峰、权重平滑 → 右：等价缩放后两边都变得平缓易量化</span>
+  </div>
+  <div class="visual-card-body">
+    <svg viewBox="0 0 860 186" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="离群值与 SmoothQuant 平滑迁移直觉示意图">
+      <style>
+        .tl{font:600 12px "Inter","PingFang SC",sans-serif;fill:var(--text-1,#18181b)}
+        .ts{font:500 11px "Inter","PingFang SC",sans-serif;fill:var(--text-3,#71717a)}
+      </style>
+      <!-- Left: Before SmoothQuant -->
+      <rect x="10" y="10" width="380" height="166" rx="7" fill="var(--bg-soft,#f6f6f7)" stroke="var(--border,#e5e7eb)"/>
+      <text x="26" y="32" class="tl">变换前：激活存在极端尖峰通道（极难量化）</text>
+      <!-- Activation bars -->
+      <text x="26" y="72" class="ts">激活 X</text>
+      <g transform="translate(80,58)">
+        <line x1="0" y1="42" x2="285" y2="42" stroke="var(--border-strong,#d1d5db)"/>
+        <rect x="10"  y="32" width="16" height="10" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="38"  y="30" width="16" height="12" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="66"  y="34" width="16" height="8"  rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="94"  y="4"  width="16" height="38" rx="2" fill="var(--danger-bg,#fef2f2)" stroke="var(--danger-bd,#dc2626)"/>
+        <text x="116" y="14" font-size="10.5" fill="var(--danger-fg,#991b1b)">离群 ×50</text>
+        <rect x="122" y="31" width="16" height="11" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="150" y="33" width="16" height="9"  rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="178" y="30" width="16" height="12" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="206" y="34" width="16" height="8"  rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="234" y="32" width="16" height="10" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+      </g>
+      <!-- Weight bars -->
+      <text x="26" y="144" class="ts">权重 W</text>
+      <g transform="translate(80,120)">
+        <line x1="0" y1="36" x2="285" y2="36" stroke="var(--border-strong,#d1d5db)"/>
+        <rect x="10"  y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="38"  y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="66"  y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="94"  y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="122" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="150" y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="178" y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="206" y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="234" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+      </g>
+
+      <!-- Arrow -->
+      <text x="430" y="86" text-anchor="middle" class="ts">等价缩放</text>
+      <text x="430" y="104" text-anchor="middle" font-size="18" fill="var(--accent,#0d9488)">→</text>
+      <text x="430" y="122" text-anchor="middle" class="ts">(X/s)(sW)</text>
+
+      <!-- Right: After SmoothQuant -->
+      <rect x="470" y="10" width="380" height="166" rx="7" fill="var(--bg-soft,#f6f6f7)" stroke="var(--border,#e5e7eb)"/>
+      <text x="486" y="32" class="tl">平滑后：激活尖峰削低、权重略抬高（两边皆好量化）</text>
+      <text x="486" y="72" class="ts">激活 X/s</text>
+      <g transform="translate(546,58)">
+        <line x1="0" y1="42" x2="285" y2="42" stroke="var(--border-strong,#d1d5db)"/>
+        <rect x="10"  y="30" width="16" height="12" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="38"  y="28" width="16" height="14" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="66"  y="32" width="16" height="10" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="94"  y="20" width="16" height="22" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="122" y="29" width="16" height="13" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="150" y="31" width="16" height="11" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="178" y="28" width="16" height="14" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="206" y="32" width="16" height="10" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+        <rect x="234" y="30" width="16" height="12" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
+      </g>
+      <text x="486" y="144" class="ts">权重 sW</text>
+      <g transform="translate(546,120)">
+        <line x1="0" y1="36" x2="285" y2="36" stroke="var(--border-strong,#d1d5db)"/>
+        <rect x="10"  y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="38"  y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="66"  y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="94"  y="12" width="16" height="24" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="122" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="150" y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="178" y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="206" y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="234" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+      </g>
+    </svg>
+  </div>
+</div>
+
+<div class="formula-card">
+  <div class="formula-body">
+    $$\text{SmoothQuant / AWQ：}\quad Y = X W = \bigl(X \cdot \mathrm{diag}(s)^{-1}\bigr)\bigl(\mathrm{diag}(s) \cdot W\bigr), \quad s_j = \frac{\max(|X_j|)^\alpha}{\max(|W_j|)^{1-\alpha}}$$
+    $$\text{QuaRot（正交旋转）：}\quad Y = X W = (X H)(H^{\top} W), \quad H^{\top} H = I$$
+  </div>
+  <div class="formula-foot">
+    <span>这两种都是<strong>数学上完全等价</strong>的变换（乘积 \(XW\) 不变），但能把极难量化的离群尖峰提前消解掉，并直接吸收到离线权重里，推理时几乎零额外计算。</span>
+  </div>
+</div>
+
+主流 PTQ 算法各有侧重，它们导出的是相同位宽，区别在于“如何更聪明地挑量化值”：
+
+| 算法 | 一句话直觉 | 是否需校准集 | 仓库入口与适用时机 |
+| --- | --- | --- | --- |
+| **RTN / MSE 裁剪** | 确定步长后直接就近取整（或搜最优裁剪比例压低均方误差）。 | 否 | `model_free_ptq`、`slimquant_ptq` 与多数 `examples/` 脚本。**首选基线**，最快且省显存。 |
+| **GPTQ** | 量化完矩阵第 1 列后，利用校准集算出的二阶曲率（<code>H<sup>−1</sup></code>）把误差立刻补偿给后面还没量化的列。 | 是 | `llmc_oneshot.py --alg gptq`、`utils/MoE-Quant/`。当 RTN 掉点超标时优先升级。[论文](https://arxiv.org/abs/2210.17323) |
+| **AWQ / Flex AWQ-SSZ** | 用激活统计挑出最重要的 1% 显著通道，按比例放大其权重再量化以保护关键信息。 | 是（或代理统计） | `llmc_oneshot.py --alg awq`、`preprocess/` 中的 `flex_awq_ssz`。[论文](https://arxiv.org/abs/2306.00978) |
+| **SmoothQuant / Flex Smooth** | 按迁移系数 `α` 把“激活尖峰”缩小、对应权重放大，把激活量化难度平滑地分摊给权重。 | 是（或采集 `acts.pt`） | `preprocess/` 中的 `flex_smooth_quant`、MiniMax DSpark、Kimi-K3 混合版。[论文](https://arxiv.org/abs/2211.10438) |
+| **QuaRot** | 乘以正交 Hadamard 旋转矩阵 `H`，像摇匀水杯一样把集中在单个通道里的离群能量摊平到所有通道。 | 否 | `main.py --alg preprocess --transforms quarot,...`（输出仍为浮点目录）。[论文](https://arxiv.org/abs/2404.00456) |
+
+#### 为什么现实工程几乎全是“混合精度”而不是一刀切？
+
+如果把一个模型拆开看，各层对误差的敏感度天差地别：
+- **MoE 路由专家（占比 90%+）**：体量最大、每次前向只激活少数几个，最耐压，是 **INT4** 的首选目标；
+- **共享专家、Dense MLP 与大部分 Attention 投影**：占比不到 10%，压成 **INT8 / FP8** 既有加速又很稳健；
+- **敏感关键小权重（占比不足 1%～3%）**：如 **MoE 路由器（Router）**（算错选错专家整层跑偏）、**词嵌入 Embedding / 输出头 LM Head**（文字进出口）、**各类归一化 Norm**、以及特定注意力投影（如 `kv_b_proj`），保留 **BF16** 几乎不费显存却能牢牢守住模型智商。
+
+理解了这一整套原理后，下面正式进入海光 `one-click-quant` 工具链，看看这些原理在真实大模型的源码里是如何一步步落地的。
+
+---
 
 <span class="section-anchor" id="repository"></span>
 
 ## 2. 仓库结构与执行路径
 
-研究范围包括该提交中 `examples/` 的七个模型族、`preprocess/` 示例和根入口注册的模板。源码用于核对脚本的默认行为和条件分支，模型卡用于核对公开产物的配置。候选优化方案以目标环境的对照实验为验收依据。[固定源码快照](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49)
+海光 [`HYGON-AI/one-click-quant`](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49)（本文固定基线 `main@9171d1f`）把上述量化算法、主流大模型选层规则和权重打包封装成了统一工具箱。
+
+**新手上手心智地图：** 拿到一个模型时，常规架构优先走根入口 `main.py`（自动查模板或调用 `slimquant_ptq` / `llmc_oneshot`）；涉及原生低比特解码、混合精度或草稿模型的超大型 MoE 则直接查阅 `examples/` 对应模型目录；若量化后精度不达标，先跑 `--analysis` 定位敏感层，再引入 `preprocess/` 预处理或 `utils/MoE-Quant/` GPTQ 校准。
 
 ### 2.1 模块职责
 
-| 位置 | 职责 | 适用场景 |
+| 路径 | 核心职责 | 什么时候看它 |
 | --- | --- | --- |
-| [`main.py`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/main.py) | 解析参数、识别架构与模型签名、选择执行路径。也提供 `--analysis` 和 `--lm-eval` 入口。 | 核对命令行参数与执行分支。 |
-| [`templates/quant_templates.yaml`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/quant_templates.yaml) | 按架构、hidden size、层数和 scheme 注册转换脚本或 `ignore` 参数。 | 注册架构级量化配置或核对排除层。 |
-| [`llmc_oneshot.py`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/llmc_oneshot.py) | 通用 LLM Compressor 路径，构建 recipe，根据算法和配置决定是否加载校准集。 | 适用于 Transformers 可加载模型的通用 PTQ、GPTQ 和 AWQ。 |
-| [`templates/`](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates) | 包含 `model_free_ptq`、`slimquant_ptq`、FP8 转 BF16、FP8 block 转 channel 等实现。 | 流式转换、专用格式导出和通用路径之外的转换需求。 |
-| [`examples/`](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples) | 按模型组织专用脚本。包括选层、专家拆分、scale 解码、权重重打包和输出索引。 | 模型专用布局的转换与复用已有示例。 |
-| [`preprocess/`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/docs/preprocess.md) | 通过 adapter 和 YAML 描述 QuaRot、Flex Smooth、Flex AWQ-SSZ 等变换，输出供后续量化使用的浮点 checkpoint。 | 量化前的离群值与激活敏感性处理。 |
-| [`utils/MoE-Quant/`](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/utils/MoE-Quant) | 面向 MoE 的校准 GPTQ 路径，量化后另做打包。示例涵盖 W4A16/W4A8，实际命令以模型 recipe 为准。 | RTN 精度低于目标，或公开示例指定校准 GPTQ。 |
-| [`docs/precision-tuning.md`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/docs/precision-tuning.md) | 给出离群值、静态权重 MSE、激活敏感性和 Fisher 对角分析的用法。 | 定位需要保留或提高精度的模块。 |
+| [`main.py`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/main.py) | 总入口：解析命令行、读 `config.json` 识别架构与签名、决定走评测 / 分析 / 预处理 / 模板还是通用量化。 | 核对命令参数与实际执行分支。 |
+| [`templates/quant_templates.yaml`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/quant_templates.yaml) | 路由查表文件：按 `architectures[0]` + `(hidden_size, num_hidden_layers)` + `scheme` 匹配脚本或默认 `ignore`。 | 查看哪些模型已内置自动规则，或注册新模板。 |
+| [`llmc_oneshot.py`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/llmc_oneshot.py) | 基于 LLM Compressor 的通用量化路径，支持 PTQ / GPTQ / AWQ 与校准集加载。 | Transformers 原生可加载模型的常规量化。 |
+| [`templates/`](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates) | 免加载流式脚本：`model_free_ptq`、`slimquant_ptq`、`fp8_to_bf16`、`w8a8_block_cast_channel` 等。 | 不依赖 Transformers、直接操作 safetensors 文件流式转换。 |
+| [`examples/`](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples) | 七大模型族专用转换脚本：包含精细选层、三维专家拆分、原生 FP4/FP8 解码、打包与 MSE 校验。 | 大型 MoE 混合精度（W4A8+W8A8）与模型专用布局转换。 |
+| [`preprocess/`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/docs/preprocess.md) | 独立预处理框架（adapter + YAML），执行 QuaRot / Flex Smooth / Flex AWQ-SSZ，写出仍是浮点的 HF 目录。 | 先消除离群值并验证浮点等价性，再接下游任意量化。 |
+| [`utils/MoE-Quant/`](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/utils/MoE-Quant) | 面向大 MoE 的单机校准 GPTQ 工具，量化与打包分步执行（支持 W4A16 / W4A8）。 | RTN 精度低于预期时引入校准 GPTQ。 |
+| [`docs/precision-tuning.md`](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/docs/precision-tuning.md) | 离群通道 `outlier`、静态 `mse`、动态 `activation_sensi` 与 `fisher` 敏感度分析。 | 掉点后定量找出最敏感的几层加入 `ignore`。 |
 
-`main.py` 优先处理评测、分析和预处理入口，其余请求读取模型配置并查询模板。显式选择 `model_free_ptq` 或 `slimquant_ptq` 时执行对应模板。其他请求优先使用匹配的模型脚本，未匹配时调用 `llmc_oneshot`。同一 scheme 存在专用模板时，`--alg gptq` 可能仍进入模型脚本。以运行日志中的 `matched template` 或 `running generic quant` 确认执行分支。
+### 2.2 `main.py` 执行路由流程图
 
-根入口注册的模型和转换包括 Qwen2.5 小模型的 FP8 忽略规则、Qwen3-1.7B W8A8、DeepSeek-V3 FP8 block→INT8/FP8 channel、Qwen3.5 MoE BF16→INT8 channel、MiniMax M2.5/M2.7 FP8 忽略规则、Kimi K2.5 W4→INT8/FP8，以及通配的 FP8→BF16 转换。
+`main.py` 按严格顺序路由分支。特别注意：若同一 `scheme` 命中了专用模板，即使你传了 `--alg gptq` 也可能依然走模板脚本，因此务必看运行日志里的 `matched template:` 或 `running generic quant via llmc_oneshot` 确认实际路径。
 
-### 2.2 量化配置与部署兼容性
+<div class="visual-card">
+  <div class="visual-card-head">
+    <strong>main.py 执行路由决策流</strong>
+    <span>源码依据：main.py L291–340 &amp; templates/quant_templates.yaml</span>
+  </div>
+  <div class="visual-card-body">
+    <svg viewBox="0 0 860 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="main.py 执行路由流程图">
+      <defs>
+        <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717a"/>
+        </marker>
+      </defs>
+      <style>
+        .bx{fill:var(--bg,#fff);stroke:var(--border-strong,#d1d5db);stroke-width:1.2;rx:6}
+        .bx-hi{fill:var(--accent-soft,#f0fdfa);stroke:var(--accent,#0d9488);stroke-width:1.3;rx:6}
+        .bx-soft{fill:var(--bg-soft,#f6f6f7);stroke:var(--border,#e5e7eb);stroke-width:1.2;rx:6}
+        .t1{font:600 12px "Inter","PingFang SC",sans-serif;fill:var(--text-1,#18181b)}
+        .t2{font:500 10.8px "JetBrains Mono",Consolas,monospace;fill:var(--text-3,#71717a)}
+        .ln{stroke:#9ca3af;stroke-width:1.3;fill:none;marker-end:url(#arr)}
+      </style>
+      <rect x="12" y="16" width="136" height="44" class="bx-hi"/>
+      <text x="80" y="35" text-anchor="middle" class="t1">python main.py</text>
+      <text x="80" y="50" text-anchor="middle" class="t2">解析 CLI 参数</text>
 
-| 配置维度 | 核对内容 |
-| --- | --- |
-| 源权重的真实格式 | BF16/FP16、FP8 block、MXFP4、NVFP4。读配置和 safetensors header，确认真实 dtype 和 scale 的键名、形状、编码。 |
-| 目标权重与激活 | INT4 W4A8、INT4 W4A16、INT8 W8A8、FP8 W8A8。W8A8 需明确区分 INT8 与 FP8。 |
-| scale 粒度及量化方式 | 每输出通道、每组、每块、每张量。另记录对称方式、RTN、裁剪搜索、GPTQ 或平滑等。 |
-| 量化范围 | 分别记录主干 routed experts、shared experts、普通 MLP、Attention、Indexer、MTP/DSpark、Embedding/LM Head 和视觉分支的目标精度。 |
-| 输出格式 | 记录配置 schema、scale dtype、整数打包、模块名、融合前后的 layout。两套 INT4 格式可能分别用 int32 存 8 个值、用 int8 存 2 个值。 |
-| 引擎实际运行路径 | 核对精确版本上的 loader、部署 kernel、TP/EP 后的 shape、融合、Graph、回退和 MTP 接受率。 |
+      <path d="M148 38 H184" class="ln"/>
+      <rect x="188" y="12" width="166" height="52" class="bx"/>
+      <text x="271" y="33" text-anchor="middle" class="t1">1. 优先工具分支</text>
+      <text x="271" y="50" text-anchor="middle" class="t2">--lm-eval / --analysis</text>
 
-GLM-5.3 和公开的 Kimi-K3 混合方案均采用逐通道对称量化。GLM 示例直接使用 RTN，Kimi 模型卡还列有 AWQ SSZ 和 SmoothQuant。导出流程、权重兼容性和推理性能需分别核对。[GLM-5.3 W4A8 模型卡](https://www.modelscope.cn/models/hygon/GLM-5.3-Channel-INT4-w4a8) · [Kimi-K3 混合量化模型卡](https://modelscope.cn/models/hygon/Kimi-K3-Channel-W4A8-INT4-W8A8-INT8)
+      <path d="M354 38 H390" class="ln"/>
+      <rect x="394" y="12" width="172" height="52" class="bx"/>
+      <text x="480" y="33" text-anchor="middle" class="t1">2. 独立浮点预处理</text>
+      <text x="480" y="50" text-anchor="middle" class="t2">--alg preprocess</text>
+
+      <path d="M566 38 H604" class="ln"/>
+      <rect x="608" y="12" width="238" height="52" class="bx-hi"/>
+      <text x="727" y="33" text-anchor="middle" class="t1">3. 读 config.json 提取签名</text>
+      <text x="727" y="50" text-anchor="middle" class="t2">(arch[0], hidden, layers)</text>
+
+      <path d="M271 64 V92" class="ln"/>
+      <rect x="194" y="96" width="154" height="32" class="bx-soft"/>
+      <text x="271" y="116" text-anchor="middle" class="t2">run_lm_eval / analysis</text>
+
+      <path d="M480 64 V92" class="ln"/>
+      <rect x="394" y="96" width="172" height="32" class="bx-soft"/>
+      <text x="480" y="116" text-anchor="middle" class="t2">templates/preprocess_ptq</text>
+
+      <path d="M727 64 V144" class="ln"/>
+      <text x="736" y="106" class="t2">--from-preprocessed</text>
+      <text x="736" y="121" class="t2">先校验为纯浮点目录</text>
+
+      <rect x="562" y="148" width="284" height="50" class="bx"/>
+      <text x="704" y="168" text-anchor="middle" class="t1">4. 查询 quant_templates.yaml</text>
+      <text x="704" y="185" text-anchor="middle" class="t2">精确签名 → (-1,-1) → "*" 通配</text>
+
+      <path d="M562 173 H444 V238" class="ln"/>
+      <path d="M704 198 V238" class="ln"/>
+      <path d="M800 198 V218 H150 V238" class="ln"/>
+
+      <rect x="12" y="242" width="272" height="64" class="bx-hi"/>
+      <text x="148" y="263" text-anchor="middle" class="t1">A. 显式流式算法</text>
+      <text x="148" y="280" text-anchor="middle" class="t2">--alg model_free_ptq / slimquant_ptq</text>
+      <text x="148" y="295" text-anchor="middle" class="t2">跳过 YAML extra_kwargs 注入</text>
+
+      <rect x="304" y="242" width="272" height="64" class="bx"/>
+      <text x="440" y="263" text-anchor="middle" class="t1">B. 命中专用模板</text>
+      <text x="440" y="280" text-anchor="middle" class="t2">日志：matched template: ...</text>
+      <text x="440" y="295" text-anchor="middle" class="t2">DeepSeek / Qwen3.5 / Kimi / FP8→BF16</text>
+
+      <rect x="596" y="242" width="250" height="64" class="bx-soft"/>
+      <text x="721" y="263" text-anchor="middle" class="t1">C. 通用 llmc_oneshot</text>
+      <text x="721" y="280" text-anchor="middle" class="t2">日志：running generic quant</text>
+      <text x="721" y="295" text-anchor="middle" class="t2">继承 YAML ignore（若未显式覆盖）</text>
+    </svg>
+  </div>
+</div>
+
+<div class="callout warn">
+  <div class="callout-title">新手易踩坑 · 两条路径中 <code>--ignore</code> 的行为完全相反</div>
+  <ul>
+    <li><strong><code>llmc_oneshot</code> / 通用路径：</strong>命令行传 <code>--ignore</code> 会<strong>完全覆盖</strong>默认和 YAML 排除规则（CLI &gt; YAML &gt; 内置默认）。如果只写 <code>--ignore "re:.*o_proj.*"</code> 忘了带上 <code>lm_head</code> 和 <code>mlp.gate</code>，输出头与路由器会被意外量化！</li>
+    <li><strong><code>slimquant_ptq</code> 路径：</strong>命令行 <code>--ignore</code> 是<strong>追加（APPEND）</strong>到该架构自动匹配的默认排除清单之上。</li>
+  </ul>
+</div>
+
+### 2.3 常用 CLI 命令速查与 OOM 避坑参数
+
+```bash
+# 1. 最简单上手：直接用内置模板转换（自动匹配 quant_templates.yaml）
+python3 main.py --model /models/DeepSeek-R1 --scheme DeepseekV3_FP8_TO_INT8
+python3 main.py --model /models/Qwen3-1.7B-FP8 --scheme FP8_TO_BF16
+
+# 2. 免校准、免 Transformers 加载的 SlimQuant W4A8（MoE 专家 INT4 + 非 MoE INT8）
+python3 main.py --model /models/DeepSeek-V3.2-bf16 \
+  --alg slimquant_ptq --scheme W4A8 \
+  --save-dir ./output-w4a8 \
+  --ignore "re:.*self_attn.o_proj.*,re:.*self_attn.q_proj.*"
+
+# 3. 两段式解耦预处理（先消除离群值落盘浮点目录，再做下游量化）
+python3 main.py --alg preprocess \
+  --model /path/Kimi-K3 --save-dir /path/Kimi-K3-preprocessed \
+  --recipe preprocess/recipes/kimi_k3.yaml \
+  --transforms quarot,flex_awq_ssz,flex_smooth_quant --preprocess-gpus 8
+
+python3 main.py --alg slimquant_ptq \
+  --model /path/Kimi-K3-preprocessed --scheme W4A8 \
+  --save-dir /path/Kimi-K3-W4A8 --from-preprocessed
+
+# 4. 量化掉点排查：扫描离群通道或动态激活敏感层，定位 Top-10 敏感模块
+python3 main.py --model /models/Qwen3-4B --analysis outlier --analysis-top 10
+python3 main.py --model /models/Qwen3-4B --save-dir /models/Qwen3-4B-W8A8 \
+  --analysis activation_sensi --num-calibration-samples 128 --max-seq-length 512
+
+# 5. 大模型带校准跑 GPTQ 显存不足（OOM）时的减负组合参数
+python3 main.py --model /models/BigModel --scheme W8A8 --alg gptq \
+  --pipeline sequential --sequential-targets Linear \
+  --offload-hessians --device-map auto_offload --patch-for-llmc
+```
+
+> 大于 100B 模型用 `torchrun --nproc_per_node=N main.py` 加速时，上游建议 `N` 取 `2` 或 `4`；设为 `8` 可能触发 `shmem-rss`、`vm.max_map_count`、CPU RAM OOM 或多卡 hang 死。
+
+### 2.4 导出到部署的六维核对
+
+“脚本跑完写出文件”只是第一步，推理引擎（如 SGLang / vLLM）能不能正确读取、有没有跑进高效算子，取决于下面六个维度全部对齐：
+
+| 核对维度 | 确认要点 | 不对齐的典型后果 |
+| --- | --- | --- |
+| **源权重真实格式** | 以 safetensors header 真实 dtype 与 scale 键名为准，区分 BF16、FP8 block、MXFP4、NVFP4。 | 把 `uint8` MXFP4 当普通整数或漏乘 global scale。 |
+| **目标权重与激活** | 明确位宽与类型（`INT4 W4A8`、`INT4 W4A16`、`INT8 W8A8`、`FP8 W8A8`）。 | 混淆动态 INT8 与 FP8 激活路径，分发错误算子。 |
+| **Scale 粒度与算法** | Per-channel / Per-group / Per-block；登记 RTN、MSE 搜索、GPTQ 或预处理。 | scale 形状（如 `[N,1]` vs `[N,K/g]`）不符导致启动报错。 |
+| **分模块量化范围** | 分别写清 routed experts、shared experts、Dense MLP、Attention、Indexer、草稿与视觉分支。 | 融合投影两半精度不同，加载器崩溃。 |
+| **落盘 Schema 与打包** | 区分 `compressed-tensors`（int32 8-in-1）与 `SlimQuant`（int8 2-in-1 + `/16` scale）。 | 契约混用导致解包错位或数值缩放差 16 倍。 |
+| **引擎实际运行路径** | 核对精确镜像版本上的 loader、部署 kernel、TP/EP 本地 shape、融合开关与草稿接受率。 | 静默退回 eager 或通用反量化，量化后反而更慢。 |
+
+---
 
 <span class="section-anchor" id="model-quantization"></span>
 
 ## 3. 公开模型量化方案
 
-表中转换示例来自仓库源码，模型发布方案来自对应模型卡。同一模型族的不同尺寸和 checkpoint 版本可能使用不同脚本。
+开始读具体模型方案前，先用四句话扫清现代大模型里的常见架构词：
 
-| 模型族或版本 | 公开方案和选层 | 阅读入口 |
-| --- | --- | --- |
-| **GLM-5.3** | FP8 W8A8、INT8 W8A8、RTN INT4 W4A8、MoE-Quant GPTQ W4A16。W4A8 主干路由专家是 INT4，可用 `--mtp-int4` 将 MTP 路由专家一并量化为 INT4。共享专家、前几层 Dense MLP、指定 MLA/Indexer 是 INT8，`kv_b_proj`、路由器和 LM Head 等保留较高精度。GPTQ W4A16 示例对专家量化，量化与权重打包分步执行。 | [GLM 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/glm) |
-| **GLM-5.3-Flash** | 有 FP8 转换脚本、INT8 W8A8、INT4 W4A8、GPTQ W4A16。混合精度脚本支持通过参数启用线性注意力、KDA Q/K/V/O 和 Indexer 的 INT8，并可独立选择 MTP INT4。Flash 的选层包含 KDA，需按该版本的结构核对。 | [GLM-Flash 命令及选项](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/glm/README.md) |
-| **DeepSeek-V3 系列** | 注册了 FP8 block→INT8 channel 和 FP8 block→FP8 channel 模板。另外有独立预处理 recipe。 | [模板注册](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/quant_templates.yaml) · [DeepSeek-V3 预处理](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/docs/preprocess.md) |
-| **DeepSeek-V4-Pro-0813、V4.1-Flash / 1017** | Pro 有 channel FP8 W8A8 和混合 INT4 W4A8；Flash 目录同时有 FP8 channel、INT8 channel、W4A16/W4A8 专用脚本。Flash 的混合示例把 FP4/FP8 源权重解码后重编，支持单独调整 MTP、压缩器相关投影和 LM Head。1017 有独立 FP8 示例命令。 | [DeepSeek 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/deepseek) |
-| **Hy4、Hy4-Preview、Hy4-Flash** | 有 channel FP8 和 INT4 混合路线。Hy4 的 BF16 脚本默认压主干路由专家，可另开共享专家、MLA 或 DFly 的 INT8。Preview 脚本从 MXFP8 读取，并可把主干专家或 MTP 专家提高到 INT8。Flash 的 DFly 提供 INT4/INT8/BF16 选择。源码记录了线性门控量化可能触发融合路径回退的限制。 | [Hy4 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/hy4) |
-| **Kimi K2.5、Kimi-K3** | K2.5 在模板中有 W4→INT8/FP8 channel。K3 有专用 MXFP4 专家→对称 INT4 重编码脚本，也有 FP8 动态量化脚本。另有公开的 K3 混合发布模型，模型卡记录 ModelSlim、Flex AWQ SSZ 与 Flex SmoothQuant。两者各有独立配置和导出契约。 | [Kimi 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/kimi) · [K3 混合模型卡](https://modelscope.cn/models/hygon/Kimi-K3-Channel-W4A8-INT4-W8A8-INT8) |
-| **MiMo-V2/V2.5/V2.6** | 目录中有 BF16→channel 和 block FP8→channel 转换脚本。V2.6-Flash-RL 的 RTN 版按源 dtype 处理，MXFP4→INT4、FP8→INT8，已有 BF16/FP32 张量保留。V2.6 的校准 GPTQ 示例从 README 指定的 `moe-quant-v2` 分支运行，同样导出 W4A8。 | [MiMo 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/mimo) |
-| **MiniMax-M2.5、M3.1、H3** | M2.5 有 INT8 W8A8 示例，根模板另定义了 M2.5/M2.7 的 FP8 排除层。M3.1 主模型 W4A8 的 INT4 方案包含权重 MSE 搜索；DSpark 草稿可以单独导出 FP8、直接 INT8 或采集激活后做 Smooth INT8。H3 示例是 MXFP4 W4A4。 | [MiniMax 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax) |
-| **Qwen3.5-397B、Qwen3.8-Flash-Next** | Qwen3.5 示例有 channel FP8 / INT8 W8A8。Qwen3.8 有 FP8、NVFP4→MXFP4、专家 W4A16/W4A8 及分阶段混合量化。混合量化分阶段处理主网专家、指定 QKV、共享专家和线性注意力投影。PLE ngram 与 MTP 各有可选转换步骤，仓库还提供预处理配置。 | [Qwen 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/qwen) |
+- **MoE（混合专家）**：把原本单一的大 FFN 拆成几十到几百个小专家（**路由专家 Routed Experts**），每个 token 经**路由器（Router）**只挑少数几个激活；此外通常还有 1～2 个所有 token 都会经过的**共享专家（Shared Experts）**，以及最前面几层常规的 **Dense MLP**。
+- **新型注意力结构**：**MLA** 把 KV 压缩到低秩空间省显存；**DSA / CSA2** 通过 **Indexer** 筛选稀疏候选位置加速长上下文；**KDA / 线性注意力**与**滑窗注意力（SWA）**常与稀疏/全注意力交错排布以降低长文本开销。
+- **投机解码草稿模型（MTP / DSpark / DFly）**：挂在主模型旁边的轻量级预测模块，先快速“草拟”接下来几个 token 再交由主模型一次并行验证，从而提速 Decode。草稿接受率（α）直接决定加速收益。
+- **融合算子（Fused Kernel）**：推理引擎常把多个相邻矩阵合并成一个大矩阵一次算完（如 `q_a + kv_a` 融合为 `fused_qkv_a`），融合在一起的矩阵往往必须采用相同精度。
+
+### 3.1 七大模型族横向速查矩阵
+
+<div class="matrix-controls" id="model-matrix-controls">
+  <div class="filter-pills" role="group" aria-label="按模型特性筛选">
+    <button type="button" class="filter-pill is-active" data-filter="all">全部</button>
+    <button type="button" class="filter-pill" data-filter="mla">MLA / DSA / CSA2</button>
+    <button type="button" class="filter-pill" data-filter="linear">线性注意力</button>
+    <button type="button" class="filter-pill" data-filter="swa">滑窗 SWA</button>
+    <button type="button" class="filter-pill" data-filter="fp4">原生 FP4 源</button>
+    <button type="button" class="filter-pill" data-filter="draft">含草稿模型</button>
+    <button type="button" class="filter-pill" data-filter="dit">扩散 DiT</button>
+  </div>
+  <input id="model-matrix-search" class="matrix-search" type="search" placeholder="过滤模型名、精度或关键词…" aria-label="过滤模型矩阵">
+</div>
+<p class="matrix-count" id="model-matrix-count"></p>
+
+<div class="table-scroll">
+  <table id="model-matrix-table">
+    <thead>
+      <tr>
+        <th>模型版本</th>
+        <th>主干与专家</th>
+        <th>注意力 / 特性</th>
+        <th>源格式</th>
+        <th>代表目标方案</th>
+        <th>草稿与核心保留项</th>
+        <th>入口</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr data-tags="mla draft">
+        <td><strong>GLM-5.3</strong></td>
+        <td>78L（3 Dense + 75 MoE）<br>256 选 8 + 1 共享</td>
+        <td>MLA + DSA Indexer</td>
+        <td><span class="badge badge-bf16">BF16</span> / <span class="badge badge-fp8">FP8</span></td>
+        <td><span class="badge badge-int4">W4A8 INT4</span> + <span class="badge badge-int8">INT8</span><br>另含 GPTQ W4A16</td>
+        <td>MTP 1 层（默认 INT8，<code>--mtp-int4</code> 可降）；保留 <code>kv_b_proj</code>、Router</td>
+        <td><a data-diagram-model href="./architecture/?model=GLM-5.3">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/glm" target="_blank" rel="noopener noreferrer">源码 ↗</a></td>
+      </tr>
+      <tr data-tags="mla linear draft">
+        <td><strong>GLM-5.3-Flash</strong></td>
+        <td>45L（3 Dense + 42 MoE）<br>288 选 8 + 1 共享</td>
+        <td>34 KDA + 11 DSA + 视觉</td>
+        <td><span class="badge badge-fp8">FP8 128×128</span></td>
+        <td><span class="badge badge-int4">W4A8 INT4</span> + <span class="badge badge-int8">INT8</span></td>
+        <td>MTP 1 层；保留 KDA 门控/conv1d/状态、<code>kv_b_proj</code>、视觉</td>
+        <td><a data-diagram-model href="./architecture/?model=GLM-5.3-Flash">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/glm/quantize_glm5_3_flash_int4_channel.py" target="_blank" rel="noopener noreferrer">源码 ↗</a></td>
+      </tr>
+      <tr data-tags="mla draft">
+        <td><strong>DeepSeek-V3</strong></td>
+        <td>61L（3 Dense + 58 MoE）<br>256 选 8 + 共享</td>
+        <td>MLA</td>
+        <td><span class="badge badge-fp8">FP8 block</span></td>
+        <td><span class="badge badge-int8">INT8 channel</span> / <span class="badge badge-fp8">FP8</span></td>
+        <td>独立 MTP；根模板转换 + 独立预处理 recipe</td>
+        <td><a data-diagram-model href="./architecture/?model=DeepSeek-V3">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/quant_templates.yaml" target="_blank" rel="noopener noreferrer">模板 ↗</a></td>
+      </tr>
+      <tr data-tags="mla fp4 draft">
+        <td><strong>DeepSeek-V4.1-Flash</strong></td>
+        <td>40L MoE<br>384 选 6 + 共享</td>
+        <td>CSA2 + Engram</td>
+        <td><span class="badge badge-fp4">MXFP4</span> + <span class="badge badge-fp8">FP8 32×32</span></td>
+        <td><span class="badge badge-int4">W4A8 INT4</span> + 分级 <span class="badge badge-int8">INT8</span></td>
+        <td>DSpark（默认 INT4）；<code>wo_a</code> 留 BF16，<code>engram.embed</code> 透传原 FP8</td>
+        <td><a data-diagram-model href="./architecture/?model=DeepSeek-V4.1-Flash">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/deepseek/quantize_deepseek_v4_1_flash_mixed_int4_int8.py" target="_blank" rel="noopener noreferrer">源码 ↗</a></td>
+      </tr>
+      <tr data-tags="mla draft">
+        <td><strong>Hy4 / Hy4-Flash</strong></td>
+        <td>Hy4: 1 Dense + 77 MoE<br>Flash: 1 Dense + 41 MoE</td>
+        <td>门控 MLA/DSA（Flash 含 SWA + Engram）</td>
+        <td><span class="badge badge-bf16">BF16 3D融合</span><br>Preview: MXFP8</td>
+        <td><span class="badge badge-int4">W4A8 INT4</span> + 开关 <span class="badge badge-int8">INT8</span></td>
+        <td>DFly2 草稿；<code>linear_gate</code> INT8 会触发融合回退 eager</td>
+        <td><a data-diagram-model href="./architecture/?model=Hy4">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/hy4" target="_blank" rel="noopener noreferrer">源码 ↗</a></td>
+      </tr>
+      <tr data-tags="linear fp4">
+        <td><strong>Kimi K2.5 / Kimi-K3</strong></td>
+        <td>K2.5: 61L (384→8)<br>K3: 93L (896→16, 2 共享)</td>
+        <td>K2.5: MLA<br>K3: KDA + Attn Residuals</td>
+        <td><span class="badge badge-fp4">MXFP4</span> / W4</td>
+        <td><span class="badge badge-int4">SlimQuant INT4</span> + 混合 <span class="badge badge-int8">INT8</span></td>
+        <td>支持 QuaRot / Flex AWQ-SSZ / Flex Smooth 两段式预处理</td>
+        <td><a data-diagram-model href="./architecture/?model=Kimi-K3">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/kimi" target="_blank" rel="noopener noreferrer">源码 ↗</a></td>
+      </tr>
+      <tr data-tags="swa fp4 draft">
+        <td><strong>MiMo-V2.6-Flash-RL</strong></td>
+        <td>48L MoE<br>256 选 8 + 共享</td>
+        <td>全局 + 滑窗 SWA 交错</td>
+        <td><span class="badge badge-fp4">MXFP4</span> + <span class="badge badge-fp8">FP8</span> + <span class="badge badge-bf16">BF16</span></td>
+        <td><span class="badge badge-int4">W4A8 INT4</span> + <span class="badge badge-int8">INT8</span>（含 GPTQ）</td>
+        <td>源 TP 交错融合 QKV 须按原 TP 分片独立解码再拆分</td>
+        <td><a data-diagram-model href="./architecture/?model=MiMo-V2.6-Flash-RL">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/mimo/quantize_mimo_v26_flash_rl_int4_channel.py" target="_blank" rel="noopener noreferrer">源码 ↗</a></td>
+      </tr>
+      <tr data-tags="fp4 draft">
+        <td><strong>MiniMax-M2.5 / M3.1</strong></td>
+        <td>M2.5: 62L (256→8)<br>M3.1: 60L (128→4 + 共享)</td>
+        <td>MoE + DSpark 独立草稿</td>
+        <td>M2.5: <span class="badge badge-fp8">FP8</span><br>M3.1: <span class="badge badge-fp4">NVFP4</span> + MXFP8</td>
+        <td><span class="badge badge-int4">SlimQuant INT4</span> + <span class="badge badge-int8">INT8</span></td>
+        <td>M3.1 含 FP64 MSE 搜索；DSpark 独立导出 FP8 / INT8 / Smooth</td>
+        <td><a data-diagram-model href="./architecture/?model=MiniMax-M3%20%2F%203.1-Flash">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py" target="_blank" rel="noopener noreferrer">源码 ↗</a></td>
+      </tr>
+      <tr data-tags="dit">
+        <td><strong>MiniMax H3 DiT</strong></td>
+        <td>扩散 Transformer 主干</td>
+        <td>DiT + AdaLN + 音频/时间</td>
+        <td><span class="badge badge-bf16">diffusers 权重</span></td>
+        <td>中段 FFN <span class="badge badge-fp4">MXFP4</span>，QKV/AdaLN 可选 <span class="badge badge-fp8">FP8</span></td>
+        <td>首 2 块与末 3 块按位置保留；音频/时间/外部投影保留</td>
+        <td><a data-diagram-model href="./architecture/?model=MiniMax%20H3%20DiT">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_h3_t2va_mxfp4.py" target="_blank" rel="noopener noreferrer">源码 ↗</a></td>
+      </tr>
+      <tr data-tags="linear mla draft">
+        <td><strong>Qwen3.5 / Qwen3.8</strong></td>
+        <td>3.5: 60L (512→10)<br>3.8: 48L (512→10)</td>
+        <td>3.5: 45 Linear + 15 Full<br>3.8: 36 Linear + 12 Sparse + PLE</td>
+        <td><span class="badge badge-bf16">BF16 3D融合</span> / NVFP4</td>
+        <td>3.5: <span class="badge badge-int8">INT8</span><br>3.8: 4 阶段 <span class="badge badge-int4">W4A8</span> + <span class="badge badge-int8">INT8</span></td>
+        <td>3.8 含 ~102GiB PLE ngram（Stage 3）与 MTP（Stage 4），逐段配 MSE 校验</td>
+        <td><a data-diagram-model href="./architecture/?model=Qwen3.8-Flash-Next">图解</a> · <a href="https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/qwen" target="_blank" rel="noopener noreferrer">源码 ↗</a></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
 
 <span class="section-anchor" id="architecture"></span>
 
-### 3.1 模型架构与量化边界
+### 3.2 模型架构图解
 
-本节以公开 checkpoint 的配置和模型说明为架构依据，以所固定的仓库提交为转换依据。层数指文本主干，除非另行注明。参数名和数量仅适用于链接中的 checkpoint。开发脚本支持的布局、发布模型采用的配置和推理引擎运行时布局分别核对。
+点击不同模型族与版本，选中任意模块可查看量化边界与加载约束；带青色圆点的版本支持切换真实 CLI 开关，直观观察哪些模块位宽随之改变。
 
 <figure class="figure">
-  <iframe id="model-diagram" title="模型架构与量化路径交互图" src="./architecture/?embed=1" loading="lazy"></iframe>
-  <figcaption><a href="./architecture/">打开独立图解 ↗</a></figcaption>
+  <iframe id="model-diagram" title="模型架构与量化路径交互图" src="./architecture/?embed=1"></iframe>
+  <figcaption>
+    <span>覆盖 7 大模型族 20 个变体 · 支持真实 CLI 开关联动模拟</span>
+    <a href="./architecture/">打开独立图解 ↗</a>
+  </figcaption>
 </figure>
 
-#### GLM-5.3 与 GLM-5.3-Flash
+### 3.3 七大模型族选层细节与工程约束
 
-<a class="model-link" data-diagram-model href="./architecture/?model=GLM-5.3">查看 GLM-5.3 架构图 ↑</a>
+以下层数均指文本主干；离线脚本支持的布局、发布模型配置与推理引擎运行时布局需分别核对。
 
-**GLM-5.3 主干**有 78 层，前 3 层为 Dense MLP，其余层为 MoE。每个 MoE 层有 256 个路由专家，每 token 选 8 个。注意力采用 MLA 与 DSA，MLA 负责低秩 KV 表示，DSA 的 indexer 负责候选位置选择。MTP 在主干之外有 1 层，checkpoint 的层编号继续接在主干后面，推理时可映射到独立模块。[GLM-5.3 配置](https://huggingface.co/zai-org/GLM-5.3/blob/main/config.json)
+<div class="model-heading">
+  <h4>GLM-5.3 与 GLM-5.3-Flash</h4>
+  <a class="model-link" data-diagram-model href="./architecture/?model=GLM-5.3">在架构图中查看 →</a>
+</div>
 
-**GLM-5.3-Flash** 是多模态变体，45 层文本主干中包含 34 层线性注意力、11 层 DSA 稀疏注意力，路由专家为 288 选 8。转换脚本因此需要分别识别两种注意力：稀疏注意力的 MLA 投影及 Indexer，线性注意力的 KDA Q/K/V/O。W4A8 示例压主干路由专家，指定投影及共享专家采用 INT8；线性注意力中的门控、卷积、状态参数以及视觉分支保留。MTP 的路由专家位宽可单独改变。[GLM-5.3-Flash 模型配置](https://huggingface.co/zai-org/GLM-5.3-Flash/blob/main/config.json) · [Flash 权重分类和转换](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/glm/quantize_glm5_3_flash_int4_channel.py)
+- **架构与选层**：GLM-5.3 为 78 层（前 3 层 Dense，后 75 层 MoE 256 选 8）+ 1 层 MTP，全层 MLA + DSA；W4A8 主干路由专家走 INT4，MTP 专家（默认 INT8，`--mtp-int4` 可降）、共享专家、Dense MLP、MLA 4 投影与 Indexer `wq_b/wk` 走 INT8，`kv_b_proj` 与 Router 保留。GLM-5.3-Flash 为 45 层混合注意力（34 层 KDA 线性 + 11 层 DSA 稀疏），288 选 8，从官方 `FP8 128×128` 转换，KDA 门控/conv1d/状态与视觉分支保留。
+- **融合与映射约束**：`q_a_proj + kv_a_proj_with_mqa` 运行时融合为 `fused_qkv_a_proj_with_mqa`，必须同档；共享专家与路由专家精度不同，非自动关闭平台须加 `--disable-shared-experts-fusion`；CUDA 上 `indexer.wk` 融合冲突需设 `SGLANG_DISABLE_DSA_INDEXER_FUSION=1`（DCU 不融合）；MTP `layers.78` 运行时映射到 `model.decoder.*`，ignore 规则不可写死 `layers.N`。[GLM-5.3 配置](https://huggingface.co/zai-org/GLM-5.3/blob/main/config.json) · [GLM 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/glm)
 
-**量化边界。** 这里的 INT4 目标主要是专家的 Gate、Up 和 Down 三个权重。MLA/DSA 和 KDA 是不同模块，需分别匹配权重字段。Attention 投影的权重量化、注意力算子所用激活精度、KV 或递归状态的存储精度也应分别登记。
+<div class="model-heading">
+  <h4>DeepSeek-V3、DeepSeek-V4-Pro 与 DeepSeek-V4.1-Flash</h4>
+  <a class="model-link" data-diagram-model href="./architecture/?model=DeepSeek-V4.1-Flash">在架构图中查看 →</a>
+</div>
 
-#### DeepSeek-V3、DeepSeek-V4 与 DeepSeek-V4.1-Flash
+- **架构与选层**：DeepSeek-V3 为 61 层（3 Dense + 58 MoE，256 选 8）+ MTP，由根模板注册 `FP8 block → Channel INT8 / FP8`。DeepSeek-V4.1-Flash 为 40 层（384 选 6），含 CSA2（Full/Reindex/Reuse）、Engram 与 3 层 DSpark 草稿；源格式为 MXFP4 专家 + FP8 `32×32 (ue8m0)` 线性层。混合脚本提供 P1 默认（专家 INT4 + 共享 INT8）、`--int8-p2`（`wq_a/wkv/wq_b`）、`--int8-p3`（`wo_b/indexer.wq_b/engram.wkv`）与 `--mtp-experts` 三档体积权衡（`int4 6.34G / int8 12.67G / bf16 25.31G`）。
+- **引擎约束**：`wo_a` 带 `is_bmm=True` 走手写分组 BMM 路径，仅支持 fp8/bf16，直接量化 INT8 会在 `profile_run` 抛 `view size` 崩溃；跑 compressed-tensors INT4 须绕过硬编码 MXFP4 的 MegaMoE 后端；`engram.embed` 须原样透传 FP8 + 裸 `.scale`。[V4.1-Flash 说明](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash) · [V4.1-Flash 混合源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/deepseek/quantize_deepseek_v4_1_flash_mixed_int4_int8.py)
 
-<a class="model-link" data-diagram-model href="./architecture/?model=DeepSeek-V4.1-Flash">查看 DeepSeek-V4.1-Flash 架构图 ↑</a>
+<div class="callout danger">
+  <div class="callout-title">经典故障 · DSpark 草稿未与主干同档导致“主模型流畅，MTP 接受率精确归零”</div>
+  <p>DSpark 运行时把 3 个草稿层直接注册在 <code>model.layers.40/41/42</code>，无 <code>mtp.</code> 前缀。开启 <code>--int8-p2</code> 移除兜底 ignore 后，INT8 配置组同时命中主干与草稿；若草稿对应权重仍存 BF16，加载器会静默截断为 int8 且 <code>weight_scale</code> 留在 <code>torch.empty</code> 未初始化脏内存。草稿因与主干共享 Embedding/LM Head 仍能吐出合法词元，但每步皆错，导致接受率精确塌到 0。</p>
+</div>
 
-**DeepSeek-V3** 为 61 层 MLA/MoE 主干，前三层是 Dense MLP，路由专家为 256 选 8，并有独立 MTP 权重。仓库为该架构注册 FP8 block 转 INT8/FP8 channel。每层的保留策略由模块范围决定；选中的权重按源块 scale 解码后重新计算通道 scale。仓库另有 DeepSeek-V3 的预处理配置。[DeepSeek-V3 配置](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json) · [模型模板和预处理](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/docs/preprocess.md)
+<div class="model-heading">
+  <h4>Hy4、Hy4-Flash 与 Hy4-Preview</h4>
+  <a class="model-link" data-diagram-model href="./architecture/?model=Hy4">在架构图中查看 →</a>
+</div>
 
-**DeepSeek-V4 系列**保留 MoE，并将长上下文注意力拆成稀疏与重压缩路径。**V4-Pro-0813** 有 61 个主干层，专家为 384 选 6，仓库提供专用的 channel FP8 和混合 INT4 两种入口。**V4.1-Flash** 的公开配置有 40 个主干层，专家同为 384 选 6。公开模型说明还列出 CSA2 的 Full、Reindex、Reuse 模式、Engram 条件记忆以及 DSpark 草稿。量化范围需区分独立计算的投影和跨层共享的 KV 或索引。[DeepSeek-V4 模型卡](https://fe-static.deepseek.com/chat/transparency/deepseek-V4-model-card-EN.pdf) · [V4-Pro-0813 配置](https://huggingface.co/deepseek-ai/DeepSeek-V4-Pro-0813/blob/main/config.json) · [DeepSeek-V4.1-Flash 说明与配置](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
+- **架构与选层**：Hy4 为 1 Dense + 77 MoE（门控 MLA/DSA + Hyper-Connections + 视觉 + DFly2）；Hy4-Flash 为 1 Dense + 41 MoE（稀疏 + SWA 交错 + Engram + DFly2）；Hy4-Preview 面向 MXFP8 源并给 MTP 专家单留档位。BF16 源专家为融合三维张量 `gate_up_proj[E, 2I, H]` 与 `down_proj[E, H, I]`，脚本拆分为逐专家二维矩阵后再打包 INT4，其余线性层由 `--int8-mla / --int8-mlp / --int8-dfly` 等开关按需扩展。
+- **引擎约束**：`self_attn.linear_gate` 区别于 MoE 路由 `mlp.gate`，HPC 融合 gated-MLA 内核硬性要求 BF16 gate，开启实验项 `--int8-linear-gate` 会退回 eager 模式降速；主干正则须带 `^(?!.*dfly_layers)` 防止误伤草稿；sglang 的 `normalize_hyv4_weight_scale` 与 dfly 校验默认仅放行 FP8/MXFP4，需确认镜像补丁。[Hy4 架构](https://github.com/Tencent-Hunyuan/Hy4) · [Hy4 转换示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/hy4)
 
-**量化边界。** V4.1-Flash 示例把主干原生 FP4 路由专家重编码为 INT4，把选中的 FP8 线性权重按组转 INT8。其中 `wq_a/wkv` 要核对融合加载，Indexer 投影需复核稀疏位置选择，`wo_a` 涉及独立计算路径，Engram 表与 Engram 投影分别处理。草稿层在引擎中可注册到主干层编号之后，输出配置必须覆盖该映射。[V4.1-Flash 转换源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/deepseek/quantize_deepseek_v4_1_flash_mixed_int4_int8.py)
+<div class="model-heading">
+  <h4>Kimi K2.5 与 Kimi-K3</h4>
+  <a class="model-link" data-diagram-model href="./architecture/?model=Kimi-K3">在架构图中查看 →</a>
+</div>
 
-#### Hy4、Hy4-Preview 与 Hy4-Flash
+- **架构与选层**：Kimi K2.5 为 61 层（1 Dense + 60 MoE，384 选 8）+ MLA + 视觉，由根模板处理 W4 → INT8/FP8 channel。Kimi-K3 为 93 层（1 Dense + 92 MoE，896 选 16，2 共享专家）+ Kimi Delta Attention + Attention Residuals + 视觉。
+- **两条路线**：纯专家脚本将原生 MXFP4 重编码为 SlimQuant INT4（int8 2-in-1，`scale / 16`），保留 Attention/共享专家/视觉；公开混合模型另结合 ModelSlim、Flex AWQ-SSZ 与 Flex SmoothQuant。使用 `preprocess/recipes/kimi_k3.yaml` 时须注意先解包 MXFP4 至 BF16 会使中间目录体积显著大于源 1.5 TB。[Kimi-K3 配置](https://huggingface.co/moonshotai/Kimi-K3/blob/main/config.json) · [Kimi 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/kimi) · [K3 混合模型卡](https://modelscope.cn/models/hygon/Kimi-K3-Channel-W4A8-INT4-W8A8-INT8)
 
-<a class="model-link" data-diagram-model href="./architecture/?model=Hy4">查看 Hy4 架构图 ↑</a>
+<div class="model-heading">
+  <h4>MiMo-V2、MiMo-V2.5 与 MiMo-V2.6-Flash-RL</h4>
+  <a class="model-link" data-diagram-model href="./architecture/?model=MiMo-V2.6-Flash-RL">在架构图中查看 →</a>
+</div>
 
-**Hy4** 的公开说明列出 1 层 Dense 和 77 层 MoE，采用门控 MLA/DSA、残差 Hyper-Connections、视觉编码器与 DFly2 草稿。**Hy4-Flash** 的文本主干为 1 层 Dense 加 41 层 MoE，稀疏注意力与滑窗注意力交错，另有 Engram 和 DFly2。DFly2 重用主模型的 KV 和稀疏索引。仓库中的 **Hy4-Preview** 转换入口读取另一种 MXFP8 checkpoint，并显式给 MTP 专家留了单独档位。[Hy4 架构说明](https://github.com/Tencent-Hunyuan/Hy4) · [Hy4-Flash 架构说明](https://github.com/Tencent-Hunyuan/Hy4-flash) · [Hy4 转换示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/hy4)
+- **架构与选层**：三代均为 48 层全局 + 滑窗 SWA 交错、256 选 8 MoE。V2.6-Flash-RL RTN 脚本按源 dtype 与键名自动分流：MXFP4 专家 → INT4 W4A8，FP8 线性层 → INT8 W8A8，原有 BF16/FP32 原样保留；另有基于 `moe-quant-v2` 分支的校准 GPTQ W4A8 方案。
+- **TP 融合 QKV 约束**：源融合 QKV 按原 `metadata.tp_size` 交错拼接，必须逐原 TP 分片独立解码再拆成标准 `q_proj/k_proj/v_proj`，禁止在整个拼接矩阵上直接广播 scale。启动时同步校验 index `total_size` 与 header 字节偏移。[MiMo-V2.6 配置](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL/blob/main/config.json) · [MiMo 脚本](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/mimo)
 
-**量化边界。** BF16 专家输入是融合的三维张量，典型为 `gate_up_proj[E, 2I, H]` 和 `down_proj[E, H, I]`。转换脚本拆出每个专家的二维权重，再写成目标加载器识别的键名。主网专家的 INT4、共享专家的 INT8、门控和 DFly 的精度分别控制。Attention 层的 `linear_gate` 与 MoE 的路由器 `mlp.gate` 是两个模块。前者改变 dtype 可能影响 gated-MLA 融合，后者决定专家选择。
+<div class="model-heading">
+  <h4>MiniMax-M2.5、M3 / M3.1-Flash 与 H3 DiT</h4>
+  <a class="model-link" data-diagram-model href="./architecture/?model=MiniMax-M3%20%2F%203.1-Flash">在架构图中查看 →</a>
+</div>
 
-#### Kimi K2.5 与 Kimi-K3
+- **MoE 与草稿**：M2.5（62 层，256 选 8）先 FP8 转 BF16 再做无数据 W8A8 PTQ，排除 `lm_head`、`moe.gate` 与 `e_score_correction_bias`。M3.1-Flash（60 层，128 选 4 + 共享专家）分别解码原生 NVFP4 专家（经 FP64 17 档裁剪 MSE 搜索转 SlimQuant INT4）与 MXFP8 线性层（转 INT8）；DSpark 独立导出 FP8、直接 INT8 或激活采集 Smooth INT8。
+- **H3 扩散 Transformer（DiT）**：不同于文本大模型按模块类型选层，扩散模型按去噪 block 位置选层——仅中段 block 的 FFN 默认量化为 MXFP4，首 2 块与末 3 块保留原精度，QKV 与 AdaLN 有独立 FP8 开关，音频/时间/外部投影保留。[M3.1-Flash 配置](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash/blob/main/config.json) · [MiniMax 示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax)
 
-<a class="model-link" data-diagram-model href="./architecture/?model=Kimi-K3">查看 Kimi-K3 架构图 ↑</a>
+<div class="model-heading">
+  <h4>Qwen2.5、Qwen3、Qwen3.5 MoE 与 Qwen3.8-Flash-Next</h4>
+  <a class="model-link" data-diagram-model href="./architecture/?model=Qwen3.8-Flash-Next">在架构图中查看 →</a>
+</div>
 
-**Kimi K2.5** 文本配置为 61 层，前 1 层 Dense，路由专家为 384 选 8，另有共享专家和视觉分支。仓库通过 `KimiK25ForConditionalGeneration` 匹配 W4 源权重转 INT8/FP8 channel 的模板。**Kimi-K3** 的文本主干为 93 层，前 1 层 Dense，配置为 896 选 16、2 个共享专家。K3 模型说明列出了 Kimi Delta Attention 和 Attention Residuals，模型包含视觉编码器和多模态投影。[Kimi K2.5 配置](https://huggingface.co/moonshotai/Kimi-K2.5/blob/main/config.json) · [Kimi-K3 模型说明](https://huggingface.co/moonshotai/Kimi-K3) · [Kimi-K3 配置](https://huggingface.co/moonshotai/Kimi-K3/blob/main/config.json)
+- **模板与 4 阶段流水线**：Qwen2.5-0.5B `(896, 24)`、Qwen3-1.7B `(2048, 28)` 与 Qwen3.5-397B（60 层：45 线性 + 15 全注意力，512 选 10）均由根模板处理。Qwen3.8-Flash-Next（48 层：36 线性 + 12 稀疏/全注意力，512 选 10）采用四阶段渐进混合量化，每阶段均配独立 `-MSE.py` 还原校验：
+  1. **Stage 1**：主网融合专家拆分为逐专家二维矩阵 → INT4；
+  2. **Stage 2**：追加 `self_attn.{q,k,v}_proj`、`shared_expert`、`linear_attn.{in_proj_qkv,in_proj_z}` → INT8；
+  3. **Stage 3（可选）**：将约 102 GiB 的 PLE ngram 表压为 INT8（`per_tensor` 或 `per_channel`，需核对 lookup 反量化路径）；
+  4. **Stage 4（可选）**：同步量化 MTP 专家 INT4 + 指定层 INT8，并更新 `compression_config` 移除整段 `re:^mtp\..*` 排除。[Qwen3.8 配置](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/config.json) · [四阶段说明](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/qwen/qwen3_8-flash-next)
 
-**量化边界。** K3 的专家转换脚本解码原生 MXFP4 后重编码为逐通道 INT4。另一个 FP8 示例排除了 Attention、视觉模块、部分 MoE 前后投影和残差投影；公开混合模型又有专门的 INT8 模块清单和预处理。比较三种产物时，先确定具体受到影响的参数组，再核对对应的 loader 和激活路径。[Kimi 专用脚本](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/kimi) · [海光混合发布配置](https://modelscope.cn/models/hygon/Kimi-K3-Channel-W4A8-INT4-W8A8-INT8)
+### 3.4 五条可复用的选层原则与转换管线
 
-#### MiMo-V2、V2.5 与 MiMo-V2.6-Flash-RL
+1. **按参数占比与真实算子红利定优先级**：MoE 路由专家永远优先评估 INT4；共享专家、Dense 与 Attention 投影从 INT8 / FP8 起步，前提是存在高效融合算子。
+2. **以“运行时融合单元”为单位配位宽**：`fused QKV`、`q_a + kv_a`、`indexer.wk + weights_proj`、`shared + routed experts` 必须成组核对，严禁半边量化。
+3. **保留项写明原因与物理动作**：区分原样复制、低精度解码转 BF16 与仅配置 ignore，注明出于质量、引擎限制还是收益考量。
+4. **把草稿模型作为独立一等公民验收**：核对运行时层号映射、配置命中、接受率 α 与端到端 TPOT。
+5. **单一分类清单驱动写盘与配置生成**：对每张张量维护 `(src_key, runtime_module, action, target_format)`，在 dry-run 阶段断言分组互斥与覆盖率。
 
-<a class="model-link" data-diagram-model href="./architecture/?model=MiMo-V2.6-Flash-RL">查看 MiMo-V2.6-Flash-RL 架构图 ↑</a>
-
-**MiMo-V2-Flash、V2.5 与 V2.6-Flash-RL** 的公开文本配置都为 48 层，采用全局与滑窗注意力交错，路由专家为 256 选 8。V2-Flash 与 V2.5 的顶层架构名分别为 `MiMoV2FlashForCausalLM` 和 `MiMoV2ForCausalLM`，选脚本时也要区分源 checkpoint 格式。仓库有浮点权重转 channel、分块 FP8 转 channel，以及 V2.6-Flash-RL 原生 MXFP4/FP8 转整数三类入口。V2.6-Flash-RL 还包含 MTP/投机解码子模型，其 FP8 注意力涉及源 TP 交错的融合 QKV。[MiMo-V2-Flash 配置](https://huggingface.co/XiaomiMiMo/MiMo-V2-Flash/blob/main/config.json) · [MiMo-V2.5 配置](https://huggingface.co/XiaomiMiMo/MiMo-V2.5/blob/main/config.json) · [MiMo-V2.6-Flash-RL 配置](https://huggingface.co/XiaomiMiMo/MiMo-V2.6-Flash-RL/blob/main/config.json) · [MiMo 转换脚本](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/mimo)
-
-**量化边界。** V2.6 的 RTN 脚本按“源 dtype + 权重名”判断。符合区域和类型的 MXFP4 专家进入 INT4，FP8 线性层进入 INT8，已有 BF16/FP32 权重保留。融合 QKV 要按原 TP 分片分别解码，然后才能拆分成标准 Q/K/V 张量。直接在整个拼接矩阵上广播 scale 会破坏源布局。独立子模型的量化和部署配置应单独记录。
-
-#### MiniMax-M2.5、M3/M3.1-Flash 与 H3
-
-<a class="model-link" data-diagram-model href="./architecture/?model=MiniMax-M3%20%2F%203.1-Flash">查看 MiniMax-M3 / 3.1-Flash 架构图 ↑</a>
-
-**MiniMax-M2.5** 的公开配置为 62 层，MoE 路由专家为 256 选 8，并含 MTP。仓库的 INT8 示例先将源 FP8 转 BF16，再做无需数据的 W8A8 PTQ，明确排除 LM Head、MoE gate 和路由分数修正项。**MiniMax-M3** 的专用脚本按多模态架构选择加载类，再将专家映射为可量化的 Linear。**M3.1-Flash** 的主干公开配置为 60 层，路由专家为 128 选 4，另有共享专家，仓库为主模型和 DSpark 草稿分别导出权重。主模型中 NVFP4 专家和 MXFP8 线性层由不同解码分支处理。[M2.5 配置](https://huggingface.co/MiniMaxAI/MiniMax-M2.5/blob/main/config.json) · [M3.1-Flash 配置](https://huggingface.co/MiniMaxAI/MiniMax-M3.1-Flash/blob/main/config.json) · [MiniMax 转换示例](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax)
-
-**H3 是扩散 Transformer（DiT）转换示例。** 脚本处理 diffusers 目录中的 transformer 权重。默认量化中段 block 的 FFN 投影，首两块和末三块保留原精度。Q/K/V 可一起选入 FP8，AdaLN 有独立 FP8 开关，音频、时间和外部投影等模块保留。该脚本注明其选层参照已有实现，质量尚未评测。这个案例的选层依据是去噪主干的 block 位置、投影类型及加载约束。[H3 DiT 选层与格式](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_h3_t2va_mxfp4.py)
-
-#### Qwen2.5、Qwen3、Qwen3.5 MoE 与 Qwen3.8-Flash-Next
-
-<a class="model-link" data-diagram-model href="./architecture/?model=Qwen3.8-Flash-Next">查看 Qwen3.8-Flash-Next 架构图 ↑</a>
-
-**Qwen2.5-0.5B、Qwen3-1.7B** 对应 Dense 模型模板。两者的签名分别为 `hidden_size=896、24 层` 和 `hidden_size=2048、28 层`。前者为 FP8 路径补充输出头排除规则，后者使用专用 W8A8 模板。**Qwen3.5-397B-A17B** 的公开文本配置为 60 层，45 层线性注意力与 15 层全注意力交错，路由专家为 512 选 10。仓库按 MoE 架构选用 BF16 转逐通道方案，量化器需同时认识专家与共享专家的张量结构。[模板注册](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/quant_templates.yaml) · [Qwen3.5-397B 配置](https://huggingface.co/Qwen/Qwen3.5-397B-A17B/blob/main/config.json)
-
-**Qwen3.8-Flash-Next** 的文本主干为 48 层，其中 36 层是线性注意力、12 层为稀疏注意力所在的 full-attention 层。公开资料另列出稀疏注意力、残差连接和逐层嵌入（PLE）等结构，配置还有 1 层 MTP。仓库将主干专家、其他线性层、PLE ngram 表与 MTP 分成独立转换阶段。专家层可验证 INT4 GEMM，PLE 表的 INT8 则要验证 lookup 或加载时的反量化路径，两组性能指标应分别采集。[Qwen3.8-Flash-Next 架构说明](https://github.com/QwenLM/Qwen3.8-Flash-Next) · [Qwen3.8-Flash-Next 配置](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/config.json) · [分阶段量化说明](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/qwen/qwen3_8-flash-next)
-
-### 3.2 选层规则的实现
-
-专用转换脚本通常在三个层面做判断。第一层根据 checkpoint 中的模块名、层号、张量形状或 dtype 分配目标精度。第二层根据命令行开关调整 Attention、共享专家和草稿模型的范围。第三层按推理引擎的模块名和融合方式生成加载配置。三层规则需要一致，否则可能出现文件已写成 INT8、加载器却按浮点权重解析的情况。
-
-| 示例 | 分类依据 | 默认或显式启用的量化范围 | 保留项与约束 |
-| --- | --- | --- | --- |
-| GLM-5.3 RTN W4A8 | `load_layout()` 从配置读取 MoE 层及 MTP 层，`classify()` 再按权重名匹配。 | 主干路由专家 INT4。共享专家、Dense MLP、指定 MLA 与 DSA 投影 INT8。脚本默认将 MTP 路由专家设为 INT8，`--mtp-int4` 将其纳入 INT4。 | `kv_b_proj`、路由器、归一化和输出头等排除。生成配置时将 checkpoint 的 MTP 名称映射到引擎模块名。 [选层源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/glm/quantize_glm5_3_int4_channel.py) |
-| DeepSeek-V4.1-Flash 混合 INT4/INT8 | 主干路由专家、共享专家、草稿专家使用不同匹配规则；Attention 由分组开关控制。 | 主干路由专家 INT4，共享专家 INT8。打开 `--int8-p2` 后，`wq_a`、`wkv`、`wq_b` 进入 INT8，覆盖主干及草稿对应投影。`--int8-p3` 扩展到 `wo_b`、Indexer 的 `wq_b` 及配置允许的 Engram 投影。 | `wo_a` 默认 BF16，单独启用 INT8 受运行时专用路径限制。MTP/DSpark 专家可独立选择 INT4、INT8 或 BF16；运行时可能用主干层编号注册草稿，配置匹配需覆盖该映射。 [选层源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/deepseek/quantize_deepseek_v4_1_flash_mixed_int4_int8.py) |
-| Hy4 BF16 混合精度 | 融合专家张量按层识别；普通线性通过模块正则和独立开关筛选。 | 默认压缩主干路由专家。共享专家、普通 MLP、MLA、Indexer 和 DFly 通过各自的 INT8 开关扩展。 | `q_a/kv_a` 在目标加载路径中融合，需要同档位。线性门控的 BF16 融合算子对权重 dtype 有约束，脚本将门控 INT8 标为实验项。 [选层源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/hy4/quantize_hy4_mixed_int4_int8.py) |
-| MiMo-V2.6-Flash-RL RTN | `Layout.classify()` 同时检查源 dtype 与张量名。packed U8 张量须符合已知 MXFP4 专家规则。 | MXFP4 专家转换为 INT4 W4A8，FP8 线性权重转换为 INT8 W8A8。 | BF16/FP32 原样保留。源融合 QKV 按原 TP 分片分别解码，之后输出规范的独立投影。 [选层源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/mimo/quantize_mimo_v26_flash_rl_int4_channel.py) |
-| Qwen3.8-Flash-Next | 专家脚本识别 `gate_up_proj`、`down_proj` 等三维权重；混合版在后续步骤按模块名扩展 INT8。 | 专家脚本先拆出逐专家二维矩阵再量化 INT4。混合版分阶段加入 QKV、共享专家和线性注意力 INT8。 | 基础专家脚本保留其他 BF16 权重。PLE ngram 与 MTP 在混合流程中独立处理。Gate/Up 的拆分顺序是显式参数。 [专家转换脚本](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/qwen/quantize_qwen3_8_flash_next_int4_w4a16.py) · [混合转换说明](https://github.com/HYGON-AI/one-click-quant/tree/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/qwen/qwen3_8-flash-next) |
-| Kimi-K3 专家转换 | 专用脚本识别原生 MXFP4 专家权重，示例通过 `compression_config.ignore` 排除 Attention、共享专家、视觉分支等模块。 | 专家权重解码后转逐通道对称 INT4，两个 INT4 存入一个 int8，使用目标 SlimQuant scale 约定。 | 公开混合发布模型另有 INT8 线性层与校准预处理配置，应独立核对。 [专家转换说明](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/kimi/README.md) |
-| MiniMax-M3.1 | 先校验模型架构和量化配置，再用索引中已有的 `.weight_packed` 与 `.weight_scale_inv` 分组，并对专家名和完整 scale 字段做自检。 | 主模型的 NVFP4 专家转 INT4，其他选中的 MXFP8 线性矩阵转逐通道 INT8。DSpark 草稿作为独立产物导出。 | 未进入原生量化矩阵清单的张量保留；主模型和草稿的转换入口分别验证架构。 [转换脚本](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py) |
-
-### 3.3 可复用的选层原则
-
-- **按参数规模与运行路径确定压缩优先级。** 大型 MoE 的路由专家通常贡献较多权重容量，适合作为 INT4 首选。共享专家和 Attention 线性层可从 INT8 或 FP8 开始对照，首要条件是存在匹配的高效算子。
-- **按融合单元管理位宽。** 将 fused QKV、`q_a/kv_a`、Indexer 融合投影等作为配置单位。分别核对源张量拼接方式、加载切分方式及目标算子所需的 dtype 和 scale layout。源权重中可独立访问的投影，运行时可能只提供融合接口。
-- **对保留项记录原因和实际动作。** 路由器、Norm、Embedding、LM Head 和视觉分支往往优先保留高精度。每个模块应注明是出于质量、引擎限制还是预期收益，并区分原样复制、低精度解码后存 BF16 和仅排除量化配置三种处理。
-- **单独登记草稿模型。** MTP、DSpark 和 DFly 有独立的参数命名及模块映射。分别核对主干与草稿的目标位宽、加载规则、接受率和端到端延迟。主模型生成正常时，草稿仍可能因配置错配失去加速收益。
-- **从同一份分类结果生成输出与加载规则。** 对每个张量保存“源键名、运行时模块名、处理动作、目标格式”。用同一份清单驱动写盘和配置生成，并检查量化组互斥、`ignore` 命中范围及预期字段。现有示例使用名称和正则是实现方式，复用时以可验证的实际覆盖范围为准。
-
-### 3.4 源精度与目标精度的转换流程
-
-| 转换 | 数值处理 | 输出与部署核验 |
+| 源 → 目标转换 | 离线数值处理 | 落盘与核验重点 |
 | --- | --- | --- |
-| **BF16/FP16 → INT4 或 INT8** | 选中权重转为浮点工作精度，按目标通道或组求 scale，除以 scale 后取整、裁剪。对称 max-abs RTN 可用 `absmax/7` 或 `absmax/127` 作为对应整数范围的 scale。 | INT4 写入 packed 权重、原始 shape 和 scale；INT8 写入整数张量和 scale。实际 scale dtype、打包偏置和激活配置遵循目标 loader。 |
-| **BF16/FP16 → channel FP8** | 按输出通道计算 scale，将缩放后的权重限制在目标 FP8 表示范围内，再转换到指定浮点格式。 | 记录 E4M3 等具体 FP8 类型、浮点 scale 及激活配置。部署时核对 FP8 kernel 和 scale 粒度。 |
-| **FP8 block → BF16** | 按源块定义和 scale 恢复近似浮点权重，转换并写为 BF16。 | 仅改写相关权重和源量化元数据。索引应引用新张量，加载器按浮点路径读取。 |
-| **FP8 block → channel INT8 / FP8** | 按源块或原 TP 分片解码到浮点工作精度，然后按目标输出通道重新计算 scale，分别做整数取整或 FP8 dtype 转换。 | 即便输入输出都叫 FP8，源 scale 按块、目标 scale 按通道，仍需验证数值转换与元数据。 |
-| **MXFP4 或 NVFP4 → INT4 / FP8** | 解包后按源格式解释 FP4 码值和缩放，再计算目标 scale。MXFP4 和 NVFP4 各有 scale 约定；部分 NVFP4 源还带全局 scale。 | 目标 INT4 重新按 loader 约定打包。先确认 nibble 顺序、符号编码、组边界和 scale 字段；两种张量的存储 dtype 即使相同，字节含义也可能不同。 |
-| **低精度保留、原样复制或重打包** | 若权重编码、scale 含义和数值布局一致，仅复制或做等价布局变换。需要改变数值格式或 scale 粒度时，执行对应解码与重新量化。 | 用解包后的数值对照证明等价。保留原权重时，同时保留加载所需的 scale 与相关元数据。 |
-| **校准 GPTQ / AWQ 或平滑后量化** | 使用校准样本估计误差或激活尺度，再执行量化。部分预处理将变换折叠入浮点权重或 Norm，之后调用目标转换脚本。 | 分别验证预处理输出、量化产物和推理目标。记录校准集、样本数、序列长度和目标格式。同一输出格式下，收益可能集中在质量。 |
+| **BF16/FP16 → INT4 / INT8** | 转 FP32/FP64 → 按通道/组求 scale（max-abs 或 MSE 搜索）→ 取整裁剪。 | 核对契约 A（int32）还是契约 B（int8 + `/16`）与 scale dtype。 |
+| **BF16/FP16 → Channel FP8** | 按输出通道求 scale，裁剪至 `[-448, 448]` 后强转 `float8_e4m3fn`。 | 核对 E4M3FN / E4M3FNUZ 变体与激活量化路径。 |
+| **FP8 Block → BF16** | 按源 `weight_block_size` 还原浮点写 BF16。 | 清除过期源量化元数据，确保走纯浮点加载。[模板](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/fp8_to_bf16.py) |
+| **FP8 Block → Channel INT8 / FP8** | 按源块（或原 TP 分片）解码到 FP32，按输出通道重算 scale 并量化。 | 同为 FP8 时因粒度由 block 变 channel 仍须完整重算。[模板](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/w8a8_block_cast_channel.py) |
+| **MXFP4 / NVFP4 → INT4 / FP8** | 解包 nibble → 查 E2M1 表 → 乘 E8M0 或 FP8+Global scale 还原 FP32 → 重编码。 | 防 E8M0 重复减 2、防漏乘 global scale。[MiniMax 解码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py) |
+| **预处理 / 校准后量化** | QuaRot / Smooth / AWQ 折叠进浮点权重，或 GPTQ 校准补偿误差。 | 预处理先按纯浮点加载验证等价性，再接入量化。 |
 
-离线阶段写出权重和激活量化声明。运行时的动态 INT8/FP8 激活由相应算子计算。W4A8 与 W4A16 在部分脚本可共用权重数据，由配置决定激活路径；两种模式仍需验证目标加载器和实际执行算子。[FP8 转 BF16 模板](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/fp8_to_bf16.py) · [分块转通道模板](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/w8a8_block_cast_channel.py) · [MiniMax 原生格式解码与导出](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py)
+---
 
 <span class="section-anchor" id="new-model"></span>
 
 ## 4. 新模型的量化接入
 
-### 4.1 部署目标与算子约束
+当你拿到一个仓库尚未收录的新模型时，不要一上来就盲跑整模转换，按“**定目标 → 查源格式 → 选路线 → 分阶段验收**”四步推进最稳妥。
 
-部署要求包括卡型、引擎与镜像、卡数、目标上下文、投机解码配置和 SLA。相近模型的部署记录可用于确定候选方案，最终需核对目标版本的量化加载器和算子。
+### 4.1 锁定部署目标与算子约束
+
+先登记目标硬件、引擎版本和延迟要求，可结合 [海光部署 Cookbook](https://github.com/HYGON-AI/inference-cookbook-das) 与 [海光 MoE 算子列表](https://github.com/HYGON-AI/Moe) 筛选候选精度，最终以目标镜像实测加载日志为准：
 
 ```text
-目标：BW1100 / SGLang 镜像 ID / IFB 或 PD / 质量基线 / TTFT 和 TPOT 上限
-主干：专家权重类型、激活类型、scale 粒度、TP/EP 后的矩阵尺寸
-草稿：MTP/DSpark/DFly 格式、配置解析、可用的 kernel
-部署：预期加载器、Prefill/Decode 后端、是否需要 Graph 和融合
+目标环境：卡型 / 引擎与精确镜像 ID / TP-EP-PD 拓扑 / 质量红线 / TTFT 与 TPOT SLA
+主干规格：专家目标位宽 / 激活类型 / scale 粒度 / 打包契约 (compressed-tensors 或 SlimQuant) / 本地 (N, K)
+草稿规格：MTP / DSpark / DFly 独立格式 / 运行时层号映射 / 加载校验限制
+执行路径：预期 loader / Prefill & Decode 后端 / 融合开关 / 是否启用 Graph
 ```
 
-HCU 算子目录可用于筛选候选精度。实际运行时，需检查当前卡型、dtype、scale layout 和 shape 是否命中相应 kernel。[海光部署 cookbook](https://github.com/HYGON-AI/inference-cookbook-das) · [海光 MoE kernel](https://github.com/HYGON-AI/Moe)
+### 4.2 源 Checkpoint 零拷贝格式核验
 
-### 4.2 源 checkpoint 格式核验
+先查 `config.json` 摸清结构和声明格式，再用下方无需 GPU 的小脚本直接读取 `.safetensors` 文件头部元数据（不加载庞大权重，几秒即可扫描 TB 级模型），确认真实 dtype 与权重/scale 是否同片：
 
-#### 模型配置初检
-
-拿到模型后，优先查看该 checkpoint 对应 revision 的 `config.json`。它声明模型结构、源量化格式及部分模块范围，可用于确定适配的脚本和后续核验项。多模态或带草稿的 checkpoint 还要查看 `text_config`、视觉分支配置及独立草稿 checkpoint 的配置。
-
-| 配置类别 | 重点字段或字段示例 | 检查目的 |
+| 配置类别 | 核对字段 | 检查目的 |
 | --- | --- | --- |
-| 架构与模板匹配 | `architectures`、`model_type`、`hidden_size`、`num_hidden_layers`、`text_config` | 判断是否已有通用模板或专用转换脚本。此仓库的 `main.py` 以顶层 `architectures[0]` 识别架构，hidden size 和层数优先读顶层，缺失时读 `text_config`。 |
-| 层类型与专家范围 | `mlp_layer_types`、`first_k_dense_replace`、`n_routed_experts`、`num_experts_per_tok` 等 | 区分 Dense 层和 MoE 层，确定路由专家、共享专家与路由器的候选规则。各架构字段名不同，必要时对照建模代码确认默认值和层编号。 |
-| Attention 与子模块 | 注意力头数、KV 头数、层类型、MTP 层数、视觉和独立草稿配置 | 估算矩阵尺寸，识别 MLA、KDA、融合投影和草稿模块。配置给出结构线索，融合顺序和推理模块名以加载器实现为准。 |
-| 源权重格式 | `quantization_config` 或 `compression_config` 中的 `quant_method`、`format`、`weight_block_size`、`group_size`、scale 编码等 | 确定直接处理浮点权重，还是按 FP8、MXFP4、NVFP4 等源格式解码后再量化。块大小、轴顺序和 scale 编码共同决定恢复方式。 |
-| 已有量化范围 | `config_groups`、`targets`、`ignore`、`weights`、`input_activations` 等 | 核对声明的权重和激活精度、scale 粒度，以及每组适用的模块。混合精度 checkpoint 按模块组记录，避免把整个模型视为一个 dtype。 |
+| **架构与签名** | `architectures[0]`、`model_type`、`hidden_size`、`num_hidden_layers`、`text_config` | 对照 `main.py` 顶层优先、`text_config` 回退的签名逻辑。 |
+| **Dense / MoE 边界** | `mlp_layer_types`、`first_k_dense_replace`、`moe_layer_freq`、`n_routed_experts` | 明确 Dense 层与 MoE 层范围及专家数量。 |
+| **注意力与分支** | 头数/KV 头数、层注意力类型、MTP 层数、`vision_config`、PLE/Engram | 识别 MLA/KDA/SWA 交错规律及独立草稿/视觉分支。 |
+| **源量化元数据** | `quant_method`、`format`、`weight_block_size`、`group_size`、`scale_fmt` | 判断直接量化浮点，还是先按 FP8/MXFP4/NVFP4 解码。 |
+| **混合精度分组** | `config_groups`、`targets`、`ignore`、`weights`、`input_activations` | 拆清原生混合 checkpoint 各模块组的真实精度。 |
 
-`dtype` 或 `torch_dtype` 可表示模型的默认计算或加载精度。即使配置顶层写 BF16，分片里也可能有 FP8 权重或用整数容器存储的 packed 权重。配置字段缺失时，结合权重头和模型实现确认，不按模型目录名推断源格式。[仓库的架构与签名解析](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/main.py)
+```python
+#!/usr/bin/env python3
+"""零拷贝扫描 checkpoint safetensors header：统计真实 dtype、后缀及跨分片 scale。"""
+import json, struct, sys
+from collections import Counter, defaultdict
+from pathlib import Path
 
-#### 权重索引与加载器交叉核验
+def read_header(path: Path) -> dict:
+    with path.open("rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        return {k: v for k, v in json.loads(f.read(n)).items() if k != "__metadata__"}
 
-1. 读取 `model.safetensors.index.json` 的 `weight_map`，定位代表性权重及配套 scale 所在分片。单文件 checkpoint 可直接读取其 header。若转换脚本只在当前分片内查找 scale，需确认权重与 scale 同片。
-2. 检查 safetensors header 中每个张量的真实 dtype、shape 和键名。至少抽取普通线性、路由专家、Attention 和草稿各一组，验证配置声明与实际存储一致。
-3. 对照目标引擎加载器，确认源键名到运行时模块名的映射、切分和融合方式，再编写选层规则。若配置声明与分片信息冲突，应定位是哪项元数据或布局存在差异，再决定是否转换。
+def inspect(model_dir: str) -> None:
+    root = Path(model_dir)
+    idx = root / "model.safetensors.index.json"
+    shards = sorted(set(json.loads(idx.read_text(encoding="utf-8"))["weight_map"].values())) if idx.exists() else [p.name for p in sorted(root.glob("*.safetensors"))]
 
-分块格式的 scale 要按声明的块大小和轴展开，再裁剪到原矩阵尺寸。验证数据应让相邻块使用不同的 scale，并覆盖行尾与列尾。融合矩阵需要按源格式定义的专家、TP 分片或投影顺序解码，之后才能重排或重新打包。
+    dtypes, suffixes = Counter(), Counter()
+    key_shard, samples = {}, defaultdict(list)
 
-### 4.3 转换方案选择
+    for sh in shards:
+        for name, info in read_header(root / sh).items():
+            key_shard[name] = sh
+            dt = info["dtype"]
+            dtypes[dt] += 1
+            for suf in (".weight_packed", ".weight_scale_inv", ".weight_scale", ".weight_global_scale", ".scale", ".weight"):
+                if name.endswith(suf):
+                    suffixes[suf] += 1
+                    break
+            if len(samples[dt]) < 3:
+                samples[dt].append((name, info["shape"], sh))
 
-| 输入条件 | 转换方案 |
+    cross = []
+    for k, sh in key_shard.items():
+        for s_suf in (".weight_scale_inv", ".weight_scale", ".scale"):
+            if k.endswith(s_suf):
+                base = k[:-len(s_suf)]
+                for w_suf in (".weight", ".weight_packed"):
+                    if base + w_suf in key_shard and key_shard[base + w_suf] != sh:
+                        cross.append((base + w_suf, key_shard[base + w_suf], k, sh))
+
+    print("Dtypes:", dict(dtypes))
+    print("Suffixes:", dict(suffixes))
+    for dt, rows in samples.items():
+        for name, shape, sh in rows:
+            print(f"  [{dt:10s}] {str(shape):22s} {name} ({sh})")
+    print("Cross-shard weight/scale pairs:", len(cross))
+
+if __name__ == "__main__":
+    inspect(sys.argv[1])
+```
+
+### 4.3 方案选型与五阶段上线验收
+
+| 输入条件 | 转换路径 |
 | --- | --- |
-| 已有同架构、同源格式、同目标格式的例子 | 复用示例的选层规则和启动参数，指定源权重和独立输出目录。 |
-| 常规浮点 checkpoint，少量模块排除 | 使用通用 PTQ 或兼容的无校准模板。命令行验证通过后，在 `quant_templates.yaml` 注册架构、签名和 `ignore`。 |
-| 需要解码源低精度、拆分融合权重、输出混合格式 | 参考 `examples/` 为该格式写转换脚本。逐分片读写，明确模块规则、存储字段、输出 index 及 loader 名称映射。 |
-| 低精度基线质量未达标 | 根据敏感性分析保留模块精度，或回调至 INT8/BF16。涉及范围较大时，比较裁剪、平滑等预处理和基于校准数据的 GPTQ/AWQ。 |
+| 已有同架构、同源格式、同目标格式示例 | 复用 `examples/` 脚本与参数，先 `--dry-run` 核对新版本层数与命中统计。 |
+| 常规浮点模型，仅排除少量层 | 使用通用 PTQ 或无校准模板，验证通过后注册到 `templates/quant_templates.yaml`。 |
+| 需解码原生低比特、拆分融合专家或输出混合格式 | 参考 `examples/` 编写流式分片脚本，单一分类清单同时驱动写盘与配置生成。 |
+| RTN 质量不达标 | `--analysis` 定位并保留敏感层；评估 MSE 裁剪搜索、`preprocess/` 或 `MoE-Quant` GPTQ。 |
 
-预处理命令应显式指定与模型匹配的 adapter 和 YAML。验证预处理产物可按浮点权重加载后，再执行量化。通过同一批小样本比较预处理前后的输出，可定位变换本身引入的偏差。[预处理接入说明](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/docs/preprocess.md)
-
-接入记录可采用下列字段。每个目标组至少抽检一个实际转换的分片，同时为保留组确认权重精度和配置排除规则。
-
-```text
-模块组 | 源键名及 dtype | 源 scale 编码和粒度 | 转换动作 | 目标权重和激活
-       | 目标 scale 与打包 | 运行时模块名 | 预期 kernel | 排除或提精度的依据
-```
-
-分片验证通过后，在独立输出目录执行整模转换。按转换清单汇总各类张量数量，校验新索引及加载配置。源模型或目标算子改变时，重新核验选层规则和打包格式。
-
-### 4.4 转换与部署验收
-
-| 阶段 | 验证项目 | 取证要点 |
+| 验收阶段 | 验证动作 | 取证要点 |
 | --- | --- | --- |
-| 数值用例 | 源解码参考、目标量化/解包、scale 的取整或 dtype、非整除尾块。 | 各块的 scale 都相同时，边界用错也可能测不出来。 |
-| 元数据与单分片 | 对支持 `--dry-run` 的脚本执行范围检查，转换包含关键模块的分片，核对张量名、dtype、shape、索引和选层统计。 | 核对 dry-run 的执行范围及局部分片产物是否生成完整 config 和 index。 |
-| 引擎加载与输出 | 在目标镜像中按部署计划配置 MTP、并行和 Graph，使用短文本及长上下文请求验证，并记录实际 loader 和 kernel。 | 检查通用反量化、eager 回退，以及长上下文和 Decode 阶段的兼容性。 |
-| 质量对照 | 固定源 checkpoint、数据集、prompt 和采样配置。覆盖关键业务任务，并用独立样本复核。 | 同时记录张量误差与任务得分。改变源 checkpoint 时，按不同基线报告结果。 |
-| 端到端性能 | 功能验证通过后，按相同卡数、缓存策略和 SLA 测试持续负载。记录成功率、延迟与吞吐。 | 分别统计单请求延迟与稳态吞吐。 |
+| **1. 数值单测** | 源解码参考对照、目标 pack/unpack 往返、scale dtype、非整除尾块。 | 相邻块必须使用**不同 scale**，避免全同 scale 掩盖轴序错误。 |
+| **2. Dry-run 与单分片** | 执行 `--dry-run` 核对计数与互斥性；`--only-files` 抽转含专家/Attention/草稿的分片。 | 检查运行时模块名映射及局部分片是否完整写出索引与配置。 |
+| **3. 引擎加载与功能** | 目标镜像按部署拓扑启动，短文本与长上下文压测 Prefill/Decode 与 Graph 回放。 | 核查日志实际 loader 与 kernel，确认无 eager 或通用反量化回退。 |
+| **4. 质量对照** | 固定源基线、评测集、prompt 与采样参数，核对困惑度（PPL）与关键业务得分。 | 同步留存张量级误差与任务得分；更换源基线须分栏报告。 |
+| **5. 性能与归档** | 同卡数同 SLA 下测稳态吞吐与草稿接受率；独立目录落盘重打包产物。 | 归档源版本、脚本 commit、CLI 参数、选层表、配置哈希与部署日志。 |
 
-输出需要保留源版本、脚本 commit、参数、选层表、转换统计、checkpoint 和配置哈希、引擎镜像、部署日志。校准和评测数据分别固定版本与 seed。离线重新打包时写入新目录，便于回退和按张量对照。
+---
 
 <span class="section-anchor" id="performance"></span>
 
-## 5. 量化模型的推理性能优化
+## 5. 推理性能优化
 
-### 5.1 性能瓶颈与量化变量
+量化上线后，常见的误区是“盲目把所有层都压到最低位宽”。实际优化应先定位瓶颈在哪一阶段，再每次只改一个变量做严格对照。
 
-| 性能瓶颈 | 对照变量 | 观测指标 |
+### 5.1 常见性能瓶颈与故障速查
+
+| 现象 / 瓶颈 | 典型根因 | 单一对照变量与观测指标 | 优先工程动作 |
+| --- | --- | --- | --- |
+| **显存吃紧 / 并发受限** | 大 MoE 权重挤占 HBM，KV 池容量不足。 | 主干专家 W4A8 对 W8A8；KV 精度另作独立变量。观测 KV 池容量、OOM 频率与最少卡数。 | 优先压缩路由专家至 INT4 释放显存或降卡，确认降卡后本地 shape 命中高效 kernel。 |
+| **Decode TPOT 偏慢** | 低 Batch 访存受限，或在线激活量化/解包未融合。 | 真实小 `M` 与波动路由下对比 W4A8 / W8A8 INT8 / FP8 / W4A16。测完整调用链与 Graph 回放。 | 用 AITER 复现部署实测 `(E, N, K, topk, tokens)` 耗时，定位是 GEMM 还是在线转换开销。 |
+| **Prefill TTFT 偏慢** | 大 chunk 计算受限，或排队/KV 交接占主导。 | 固定专家位宽，单调共享专家/Dense/Attention 的 INT8/FP8；分离排队、计算与 KV 交接。 | 确认融合态保持生效；若通信/排队占主导，应调 P/D 拓扑而非继续压权重位宽。 |
+| **MTP / 草稿接受率暴跌** | ① 层号重映射导致权重与 config 错配（接受率归零）；② 草稿 INT4 退化。 | 固定主干，单调草稿位宽（INT4/INT8/BF16/FP8）。记录草稿步耗时、接受率 α 与最终 TPOT。 | 先查草稿键名与 `config_groups` 匹配；若数值退化，升档草稿至 INT8 或采用 Smooth INT8。 |
+| **量化精度掉点超标** | 敏感层被误压、解码/打包契约错写或纯 RTN 误差大。 | 单层反量化 MSE 排错；`--analysis` 排序敏感层；同格式对比 RTN / MSE 裁剪 / 预处理 / GPTQ。 | 优先回调 Top-K 敏感层且不破坏融合单元；验证无 bug 后再引入校准或预处理。 |
+| **量化后变慢或启动崩溃** | 破坏融合约束（如 Hy4 `linear_gate` 退回 eager）或撞上手写路径（如 `wo_a` BMM 报错）。 | 比对 BF16 与量化版 profile kernel 清单与启动 loader 日志。 | 核对平台开关（`--disable-shared-experts-fusion` 等），回退触发回退的实验性开关。 |
+
+### 5.2 对照实验规范与四步调优顺序
+
+1. **固定基线**：锁定源 checkpoint、卡数、并行拓扑（TP/EP/PD）、镜像 ID、缓存开关、MTP 配置与压测负载；若新格式要求切后端，标记为格式与后端联合对照。
+2. **先验路径再报跑分**：通过启动日志与 profiler 确认实际命中的 kernel、激活 dtype、融合态与 Graph 路径，将搬运、缓冲、激活量化与解包开销完整纳入。
+3. **负载扫描与稳态验证**：相同到达过程与预热窗口下，先并发扫点找拐点，再持续 RPS 验稳态不积压；SLA 临界点附近拉长窗口重复多轮。
+4. **统一达标吞吐口径**：
+
+<div class="formula-card">
+  <div class="formula-body">
+    $$\text{每卡输出吞吐} = \frac{\text{测量窗口内完成并计入统计的输出 Token 总数}}{\text{测量窗口时长 (s)} \times \text{P 与 D 实际占用的总卡数}}$$
+  </div>
+  <div class="formula-foot">
+    <span>须同时报告质量得分、延迟分位数、完成 RPS、成功率与峰值显存；Prefill-Only 分开报实际重算输入 tok/s 与缓存命中逻辑吞吐。</span>
+  </div>
+</div>
+
+| 调优顺序 | 实验动作 | 判定依据 |
 | --- | --- | --- |
-| 显存不足，长上下文或可用并发受限 | 主干 routed experts 的 W4A8 对 W8A8；必要时评估 KV cache 精度，作为独立变量。 | 记录 KV 池容量、OOM 频率、可用并发和最小部署卡数。 |
-| Decode 的 TPOT 受专家 GEMM 或权重读带宽限制 | 比较目标平台上真实命中的 W4A8、W8A8 INT8、W8A8 FP8 kernel。 | 选取常见 batch 和 EP 本地专家 shape，统计动态激活量化和反量化开销、Graph 回放及回退。 |
-| Prefill 的 TTFT 受线性投影 / GEMM 限制 | 固定专家配置，分别对照共享专家、Dense 或 Attention 投影的 INT8/FP8。 | 核对融合仍生效，区分 Prefill 计算、排队与 KV 交接。 |
-| 质量达标但投机接受率或 Decode 速度下降 | 主网固定，只比较 MTP/DSpark/DFly 的 INT4、INT8、BF16 或已支持的 FP8。 | 同时记录草稿耗时、每步接受 token 数、接受率、最终 TPOT 和输出吞吐。 |
-| 位宽已经可用，但质量仍不足 | 定位敏感层，并在相同输出格式下比较 RTN、裁剪、平滑和 GPTQ。 | 验证精度收益能否支持更低位宽、更高效的算子、更大的批量或更少的设备。 |
-| 日志显示通信、排队或 KV 传输占主导 | 按阶段统计耗时并比较拓扑，评估能改变通信字节数或缓存容量的配置。 | 权重量化一般不直接改变 KV 传输或 EP dispatch 的协议、dtype 和数据量。 |
+| **1** | 在现有基线拆分阶段耗时（Router 排队、Prefill 计算、KV 交接、Decode）。 | 锁定瓶颈阶段及其中真正与量化相关的算子。 |
+| **2** | 只改变瓶颈相关模块组与目标位宽（专家对比 W4A8/W8A8；草稿主导则固定主干调草稿）。 | 同步记录 kernel、显存、质量与达标吞吐。 |
+| **3** | 在真实业务长度与持续负载下压测候选方案。 | 选出质量与 SLA 双达标的最大稳态吞吐并注明适用边界。 |
+| **4** | 精度差临门一脚时回调敏感层，或同格式升级 MSE 裁剪 / 预处理 / GPTQ。 | 复验精度与算子路径未退化；P/D 拓扑调整另立部署对照。 |
 
-### 5.2 对照实验与统计口径
+**实验台账字段**：`产物 SHA | 改动模块 | 预期 kernel | 实际 kernel | 质量 | 独立 P/D 结果 | TTFT & TPOT | 达标 RPS | 输出 tok/s/卡 | 峰值显存`
 
-1. **固定基线。** 保留同一源 checkpoint、卡数、并行拓扑、引擎镜像、缓存开关、MTP 设置和负载。对比权重量化方案时固定其他条件。新格式要求切换后端时，记录为量化格式与后端同时变化的部署对照。
-2. **执行路径确认。** 检查日志和 profile 中的实际 kernel、激活类型、融合状态和 Graph 路径。量化对照应记录数据搬运、临时缓冲、激活量化与解包开销。用代表性 shape 做算子测试，并以真实请求验证端到端结果。
-3. **负载扫描。** 使用相同到达过程、预热窗口和统计口径，逐档检查成功率、队列是否持续增长、TTFT 和 TPOT。并发扫点用于估计工作区间，持续 RPS 测试用于验证稳态容量。SLA 阈值附近增加测量窗口和重复轮次。
-4. **达标吞吐。** 整套 PD 的每卡输出吞吐是“完成并计入统计的输出 token ÷ 测量窗口秒数 ÷ P、D 实际占用的总卡数”。同时报告质量、目标延迟分位数、实际完成 RPS、成功率和峰值显存。Prefill Only 分开报请求吞吐，以及实际重算输入 token/s。单列缓存命中后的逻辑输入吞吐。
+### 5.3 各精度算子实验与 AITER 测试入口
 
-### 5.3 量化优化的对照顺序
+加载器分发同时取决于权重/激活 dtype、scale 粒度、打包契约、卡型、融合方式与本地矩阵 shape。海光 MoE 仓库列出了 `INT4×INT8`、`INT8×INT8`、`FP8×FP8`、`INT4×BF16/FP16` 等实现，部署时须以精确安装版本实测确认。[海光 MoE 支持算子](https://github.com/HYGON-AI/Moe#supported-operators)
 
-| 顺序 | 实验 | 判定依据 |
+| 对照组 | 验证重点 | 易漏计的额外开销 |
 | --- | --- | --- |
-| 1 | 在现有配置测阶段耗时。PD 分开记录 Router 排队、Prefill 计算、KV 交接和 Decode。 | 确认瓶颈阶段及其中与量化相关的算子。 |
-| 2 | 只更改瓶颈相关的模块组和目标位宽。专家 GEMM 可对照 W4A8 与 W8A8，草稿开销占主导时可固定主网并改变草稿位宽。 | 分别记录 kernel、显存、输出质量和达标吞吐。草稿实验增加接受率、每步接受 token 数和草稿步耗时。 |
-| 3 | 在实际业务长度和负载下测试候选配置。 | 比较质量与 SLA 均达标的最大稳态吞吐，并记录实测配置和适用范围。 |
-| 4 | 精度未达标时，调整已定位的敏感层，或引入校准。 | 验证目标精度及实际算子路径。P/D 拓扑调整另列为部署对照。 |
+| <span class="badge badge-bf16">W16A16</span> | BF16/FP16 Dense / MoE GEMM 浮点参考。 | 原始权重容量、读取带宽与融合基线。 |
+| <span class="badge badge-int8">W8A8 INT8</span> | INT8 权重 + 动态 INT8 激活；核对粒度实际分发。 | 激活求 scale、量化与重排是否融合及回退耗时。 |
+| <span class="badge badge-fp8">W8A8 FP8</span> | FP8 权重 + FP8 激活；确认 dtype、scale 粒度与卡型支持。 | 激活转换、scale 处理与累加路径；与 INT8 同层同 shape 对照。 |
+| <span class="badge badge-int4">W4A16</span> | 4-bit 权重 + BF16/FP16 激活；核对 group size、零点与打包。 | 解包/反量化耗时与融合度；小批 Decode 与大批 Prefill 分开测。 |
+| <span class="badge badge-int4">W4A8</span> | 逐通道 INT4 权重 + 动态 INT8 激活；核对 packed 布局与后端。 | 权重解包 + 动态激活量化 + GEMM + Graph 回放。 |
+| <span class="badge badge-fp4">原生 FP4</span> | 区分 MXFP4 / NVFP4 及激活精度，验证 WFP4 路径。 | scale 解码、分组布局，及保留原生与重编码 INT4 路径对照。 |
 
-实验记录字段为 `产物 SHA / 改动模块 / 预期 kernel / 实际 kernel / 质量 / 独立 P、D 结果 / 端到端 TTFT、TPOT / 达标 RPS / 输出 tok/s/卡 / 峰值显存`。量化方案的适用范围以实测负载、卡型和镜像版本为准。
+**三层计时边界**：须将**纯 GEMM**（输入预量化）、**完整算子调用链**（从统一 BF16/FP16 输入起，含在线量化/路由/融合）与**服务端端到端**（含调度与通信）分开计时。使用 GPU Event 或边界同步，充分预热后报分布；编译与首次 Graph 捕获单列，**仅纳入通过数值校验的结果**。
 
-### 5.4 各精度的算子实验
-
-位宽变化会改变加载器的分发条件。分发还取决于权重和激活 dtype、scale 粒度、打包布局、卡型、融合方式和本地矩阵形状。海光 MoE 仓库分别列出了 INT4×INT8、INT8×INT8、FP8×FP8、INT4×BF16/FP16 等实现。具体部署需要确认引擎命中的实现及安装版本。[海光 MoE 支持的精度](https://github.com/HYGON-AI/Moe#supported-operators)
-
-| 对照组 | 算子实验重点 | 额外需要记录的开销 |
-| --- | --- | --- |
-| **W16A16** | BF16/FP16 Dense GEMM 或 MoE GEMM，作为浮点参考。 | 原始权重容量、读取带宽、算子与融合基线。 |
-| **W8A8 INT8** | INT8 权重和动态 INT8 激活。检查 per-channel、per-block 或 per-tensor 对应的实际分发。 | 激活求 scale、量化和重排是否融合，融合输出与回退耗时。 |
-| **W8A8 FP8** | FP8 权重和 FP8 激活。确认 FP8 dtype、scale 粒度和目标架构。 | 激活转换、scale 处理和累加路径。与 INT8 对照时保持同一模型层和形状。 |
-| **W4A16** | 4 位整数权重与 BF16/FP16 激活。核对 group size、是否有零点及打包格式。 | 解包/反量化的耗时及其融合程度。小批 Decode 与大批 Prefill 分开测。 |
-| **W4A8** | 逐通道 INT4 权重与动态 INT8 激活。核对 packed 权重、scale、专家矩阵形状与所选后端。 | 同时测权重解包、激活动态量化、MoE/GEMM 及 Graph 回放。与 W4A16 对照可观察激活路径变化。 |
-| **原生 FP4** | 明确 MXFP4、NVFP4，及其对应激活精度。按实际版本验证 WFP4 路径。 | scale 解码、分组布局，以及保留原生格式与重编码 INT4 后的各自执行路径。 |
-
-**实验输入。** 从部署日志或 profile 记录本地 `M/N/K`、本地专家数 `E`、`topk`、各专家 token 分布以及 TP/EP 配置。Decode 用真实小 `M` 和波动的路由分布，Prefill 用实际 chunk 对应的较大 `M`。随机均匀路由可用于算子正确性和基础测试，真实路由采样用于对照部署表现。
-
-**计时边界。** 分别记录纯 GEMM、算子调用链和服务端三个结果。纯 GEMM 输入提前量化，计时不含离线打包。算子调用链从相同的 BF16/FP16 输入开始，覆盖在线激活量化、路由和融合操作，并记录实际输出 dtype。服务端保留实际的调度和通信。GPU 计时使用 event 或在计时边界同步，完成预热后报告延迟分布；编译与 Graph 捕获时间单独记录。各精度分别与浮点或参考实现做数值校验，性能比较只纳入校验通过的结果。
-
-**AITER 测试入口。** 以下命令在已安装、与部署版本匹配的 `aiter-das` checkout 根目录执行。数值取自当前 W4A8 测试脚本的默认矩阵形状，便于与提供相同形状参数的 W8A8 脚本对照。以部署实测形状开展正式实验时，替换 W8A8 的参数，并同步调整 W4A8 测试入口中的用例形状。
+以下命令在已安装、与部署版本匹配的 `aiter-das` checkout 根目录执行。形状取自当前 W4A8 脚本默认值以便与 W8A8 对齐；正式实验请替换为部署实测 `(E, N, K, topk, tokens)`：
 
 ```bash
 python op_tests/ci_tests/test_aiter_moe_with_config_w4a8_perchannel.py
@@ -363,4 +966,4 @@ python op_tests/ci_tests/test_aiter_moe_with_config_w8a8_channelwise.py \
   --tokens 1 8 16 32 128 512 2048 --output w8a8_fp8.csv
 ```
 
-W4A16 使用同目录的 `test_aiter_moe_with_config_w4a16.py`，需按产物指定 `--group_size`。测试脚本的 `--dtype` 表示入口张量类型，W8A8 的目标量化类型由 `--quant` 指定。若架构不支持而输出 `SKIP`，记录该组合未测。以上命令是查看公开脚本后整理的实验入口，本文未执行设备性能测试。[AITER MoE 测试目录](https://github.com/HYGON-AI/aiter-das/tree/main/op_tests/ci_tests)
+> W4A16 使用同目录 `test_aiter_moe_with_config_w4a16.py` 并指定 `--group_size`。若卡型不支持而输出 `SKIP`，应如实登记为未测。以上命令整理自公开测试脚本，**本文未在物理设备上执行设备性能测试**。[AITER MoE 测试目录](https://github.com/HYGON-AI/aiter-das/tree/main/op_tests/ci_tests)
