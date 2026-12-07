@@ -21,25 +21,27 @@ title: 海光 one-click-quant 技术笔记
 
 ## 1. 量化原理
 
-### 1.1 权重、激活与 KV Cache
+这一章按“先建立直觉，再看编码和算子，最后落回真实 checkpoint”的顺序，把大模型量化的核心概念串起来。你可以把它当成阅读后文源码和选层方案前的知识地图：每个概念都会交代**为什么需要它、用最小数字怎么算、工程上会踩什么坑**。
 
-大语言模型本质上是一个由几十亿到上万亿个小数（参数）组成的巨型矩阵计算网络。训练完成后，这些小数通常以 **16 位浮点数（BF16 或 FP16，每个数占 2 字节）** 存盘。
+### 1.1 什么是量化：先分清权重、激活和 KV Cache
 
-**量化（Quantization）**做的事情非常直白：把原本用 16 位高精度小数表示的数字，改用 **8 位（1 字节）甚至 4 位（0.5 字节）** 的低精度数字来近似表示。就像把一张无损高清图压缩成体积小 2～4 倍但肉眼几乎看不出差别的格式——减少权重存储和搬运量。量化误差和实际加速幅度需要分别验证。
+大语言模型的核心计算是大规模矩阵乘法，参数规模通常在几十亿到上万亿之间。训练完成后，这些参数一般以 **16 位浮点数（BF16 或 FP16，每个参数占 2 字节）** 存盘。
 
-要看懂所有量化术语（比如 `W4A8`、`W8A8`），必须先分清大模型推理时的**三个核心对象**：
+**量化（Quantization）**做的事情很直接：把原本用 16 位表示的数值，改用 **8 位（1 字节）或 4 位（0.5 字节）** 的低比特格式来近似表示，从而减少显存占用和访存搬运量。需要提前说明的是，位宽减半不等于推理速度自动翻倍——最终有没有加速、精度掉了多少，取决于瓶颈在哪一阶段以及底层算子是否真正命中低比特路径。
 
-- **权重（Weights，简称 `W`）**：模型训练完成后固定保存在磁盘里的参数矩阵。它们在推理期间**不会随用户输入改变**，因此可以提前离线压缩好。
-- **激活（Activations，简称 `A`）**：你输入一段提示词（Prompt）后，数据流经每一层神经网络时实时算出来的中间向量。每次输入内容不同，激活值也**实时变化**。
-- **KV Cache（键值缓存）**：模型逐字生成回答时，为了不必每生成一个新字就重算前面所有字的注意力，把历史 token 的 Key 和 Value 向量缓存在显存里。对话越长、并发越高，KV Cache 占用的显存越大。
+看懂 `W4A8`、`W8A8`、`W4A16` 这类缩写前，先分清大模型推理时的**三个对象**：
+
+- **权重（Weights，简称 `W`）**：训练完成后固定在磁盘里的参数矩阵。推理时**不会随输入文本改变**，因此可以提前离线压缩，再由推理引擎直接加载。
+- **激活（Activations，简称 `A`）**：输入一段提示词（Prompt）后，数据流经每一层线性层与注意力层实时算出的中间向量。每次输入不同，激活值就**实时变化**，因此不能直接存成固定低比特值，只能在推理时动态计算缩放系数，或用校准集提前估计缩放范围。
+- **KV Cache（键值缓存）**：自回归生成时，模型每吐出一个新 token 都要和前面所有历史 token 做注意力计算。为了不重复计算历史部分的 Key 和 Value 向量，引擎会把它们缓存在显存里。上下文越长、并发越高，KV Cache 占用的显存越大，它的精度通常独立于权重和激活单独配置。
 
 <div class="visual-card">
   <div class="visual-card-head">
-    <strong>直观图解：一次大模型推理中，权重 (W)、激活 (A) 与 KV Cache 各自在哪里</strong>
-    <span>理解 W4A8 / W8A8 / KV 量化分别压的是哪一部分</span>
+    <strong>图解：一次 Transformer 层前向中，权重 (W)、激活 (A) 与 KV Cache 的位置</strong>
+    <span>区分 W4A8 / W8A8 / KV 量化分别作用在哪一部分</span>
   </div>
   <div class="visual-card-body">
-    <svg viewBox="0 0 860 205" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Transformer 推理中权重、激活与 KV Cache 位置示意图">
+    <svg viewBox="0 0 860 228" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Transformer 推理中权重、激活与 KV Cache 位置示意图">
       <defs>
         <marker id="arw1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
           <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717a"/>
@@ -56,53 +58,48 @@ title: 海光 one-click-quant 技术笔记
         .edge{stroke:#9ca3af;stroke-width:1.3;fill:none;marker-end:url(#arw1)}
       </style>
       <!-- Input Activation -->
-      <rect x="12" y="52" width="132" height="58" class="box-a"/>
-      <text x="78" y="75" text-anchor="middle" class="t-m" fill="var(--int8-fg,#0f766e)">激活 A (实时输入)</text>
-      <text x="78" y="95" text-anchor="middle" class="t-s">随当前文本动态变化</text>
+      <rect x="12" y="48" width="132" height="58" class="box-a"/>
+      <text x="78" y="71" text-anchor="middle" class="t-m" fill="var(--int8-fg,#0f766e)">激活 A (实时输入)</text>
+      <text x="78" y="91" text-anchor="middle" class="t-s">随当前文本动态变化</text>
 
-      <path d="M144 81 H182" class="edge"/>
+      <path d="M144 77 H172" class="edge"/>
 
-      <!-- Linear / Attention Compute -->
-      <rect x="186" y="34" width="212" height="94" class="box"/>
-      <text x="292" y="57" text-anchor="middle" class="t-h">矩阵乘计算：Y = A × Wᵀ</text>
-      <rect x="202" y="68" width="180" height="46" class="box-w"/>
-      <text x="292" y="88" text-anchor="middle" class="t-m" fill="var(--int4-fg,#92400e)">权重 W (固定存盘)</text>
-      <text x="292" y="104" text-anchor="middle" class="t-s">可离线压成 INT4 / INT8 / FP8</text>
+      <!-- Attention Compute -->
+      <rect x="176" y="30" width="232" height="94" class="box"/>
+      <text x="292" y="53" text-anchor="middle" class="t-h">Attention 线性层：Y = A × Wᵀ</text>
+      <rect x="194" y="64" width="196" height="46" class="box-w"/>
+      <text x="292" y="84" text-anchor="middle" class="t-m" fill="var(--int4-fg,#92400e)">权重 W (固定存盘)</text>
+      <text x="292" y="100" text-anchor="middle" class="t-s">可离线压成 INT4 / INT8 / FP8</text>
 
       <!-- KV Cache branch -->
-      <path d="M292 128 V152" class="edge"/>
-      <rect x="176" y="156" width="232" height="38" class="box-kv"/>
-      <text x="292" y="179" text-anchor="middle" class="t-m" fill="var(--fp8-fg,#1d4ed8)">KV Cache · 缓存历史记忆 (独立精度)</text>
+      <path d="M292 124 V146" class="edge"/>
+      <rect x="158" y="150" width="268" height="36" class="box-kv"/>
+      <text x="292" y="172" text-anchor="middle" class="t-m" fill="var(--fp8-fg,#1d4ed8)">KV Cache · 历史 K/V 向量 (独立精度)</text>
 
       <!-- Middle Activation -->
-      <path d="M398 81 H442" class="edge"/>
-      <rect x="446" y="52" width="136" height="58" class="box-a"/>
-      <text x="514" y="75" text-anchor="middle" class="t-m" fill="var(--int8-fg,#0f766e)">中间激活 A'</text>
-      <text x="514" y="95" text-anchor="middle" class="t-s">进入下一层 FFN / MoE</text>
+      <path d="M408 77 H442" class="edge"/>
+      <rect x="446" y="48" width="136" height="58" class="box-a"/>
+      <text x="514" y="71" text-anchor="middle" class="t-m" fill="var(--int8-fg,#0f766e)">中间激活 A'</text>
+      <text x="514" y="91" text-anchor="middle" class="t-s">送入 FFN / MoE</text>
 
       <!-- FFN / MoE -->
-      <path d="M582 81 H618" class="edge"/>
-      <rect x="622" y="34" width="224" height="94" class="box"/>
-      <text x="734" y="57" text-anchor="middle" class="t-h">FFN / MoE 专家层</text>
-      <rect x="638" y="68" width="192" height="46" class="box-w"/>
-      <text x="734" y="88" text-anchor="middle" class="t-m" fill="var(--int4-fg,#92400e)">专家权重 W</text>
-      <text x="734" y="104" text-anchor="middle" class="t-s">可单独选择量化精度</text>
+      <path d="M582 77 H618" class="edge"/>
+      <rect x="622" y="30" width="224" height="94" class="box"/>
+      <text x="734" y="53" text-anchor="middle" class="t-h">FFN / MoE 专家层</text>
+      <rect x="638" y="64" width="192" height="46" class="box-w"/>
+      <text x="734" y="84" text-anchor="middle" class="t-m" fill="var(--int4-fg,#92400e)">专家权重 W</text>
+      <text x="734" y="100" text-anchor="middle" class="t-s">可单独选择量化精度</text>
 
       <!-- Bottom takeaway -->
-      <text x="12" y="182" class="t-s">W4A8 含义：权重 W 离线存 4-bit</text>
-      <text x="446" y="182" class="t-s">激活 A 走 8-bit 路径，scale 可静态或动态 · KV 精度独立</text>
+      <line x1="12" y1="199" x2="848" y2="199" stroke="var(--border,#e5e7eb)"/>
+      <text x="12" y="217" class="t-s">以 W4A8 为例：权重 W 离线存 4-bit，激活 A 推理时走 8-bit（scale 可动态或静态计算），KV Cache 精度独立配置</text>
     </svg>
   </div>
 </div>
 
-#### 显存占用与推理速度
+#### 显存与速度账：为什么 Prefill 和 Decode 受益方式不同？
 
-大模型推理分为两个截然不同的阶段，量化对它们的帮助各不相同：
-
-1. **Prefill** 并行处理输入 token，影响首 token 延迟（TTFT）。长输入时，矩阵乘和注意力计算都有可能成为瓶颈，低比特权重或激活的收益取决于算子、批大小和序列长度。
-2. **Decode** 按步生成 token，影响每输出 token 的耗时（TPOT）。低并发时常受权重搬运带宽限制，降低权重位宽可能减少 HBM 读量。长上下文或高并发下，KV Cache 访问、通信等开销也可能主导。
-
-下表只算权重码值，使用十进制 GB。BF16 每参数 2 字节，8 位每参数 1 字节，4 位每参数 0.5 字节。混合列假定总参数量的 94% 存为 4 位、其余存为 8 位，即平均 0.53 字节。这个比例用于示例，具体模型以选层统计为准。
+先看最直观的**显存账**。下表只统计纯权重码值（使用十进制 GB；BF16 每参数 2 字节，8 位 1 字节，4 位 0.5 字节；混合列按典型大 MoE 结构举例，假定 94% 参数为 4 位、6% 为 8 位，平均 0.53 字节/参数，实际以具体模型选层统计为准）：
 
 | 参数量 | BF16 | 8 位权重 | 4 位权重 | 94% 4 位 + 6% 8 位 |
 | --- | --- | --- | --- | --- |
@@ -110,44 +107,54 @@ title: 海光 one-click-quant 技术笔记
 | 397B | 794 GB | 397 GB | 198.5 GB | 210.4 GB |
 | 671B | 1342 GB | 671 GB | 335.5 GB | 355.6 GB |
 
-实际权重还包含 scale、未量化张量、打包对齐和分片等开销。以每 32 个 4 位值存一个 1 字节 scale 为例，权重主体每组 16 字节，scale 额外占 1 字节，相对码值增加 6.25%。
+除了码值本身，实际显存还要加上 scale、未量化张量、打包对齐与并行分片等开销。以“每 32 个 4 位值配 1 个 1 字节 scale”为例，每组权重码值占 16 字节，scale 占 1 字节，相对纯码值增加 `6.25%`。
 
+> 注意十进制 `GB` 与硬件标称 `GiB` 的换算：671B BF16 模型的纯权重约 1342 GB（约 **1250 GiB**），单是权重就几乎占满 20 张 64 GiB 显存卡；再为 KV Cache 池、图捕获和激活工作区预留空间，并按常规 2 的幂次拓扑部署，往往需要 24–32 卡。采用混合 W4A8 后，纯权重降到约 355.6 GB（约 331 GiB），8 卡能否装下仍取决于分片方式、上下文长度和并发预算。
 
-> 实际部署卡数除纯权重外，还须为 KV Cache 池和运行时激活缓冲预留显存。例如 671B BF16 模型单是权重就需要超过 20 张 64GB 显存卡。混合 W4A8 可降低权重占用。8 卡是否足够，仍取决于权重分片、KV Cache、图捕获和工作区大小。
+再看**速度账**。大模型推理分为两个阶段，量化对它们的作用机制不同：
+
+1. **Decode（逐 token 生成，决定 TPOT）**：低并发时通常卡在**显存带宽**。用一个小算例就能看清数量级：假设一个 BF16 线性层权重矩阵为 `4096 × 4096`（约 `33.6 MB`），在 `batch = 1` 时每生成 1 个 token，必须把整张 `33.6 MB` 权重从 HBM 读进芯片，却只做 1 次向量-矩阵乘（每个参数做 1 次乘加 = 2 FLOPs，算术强度仅约 **1 FLOP/Byte**），矩阵计算单元大部分时间都在等数据搬运。此时把权重从 16 位压到 4 位（`W4A16` 或 `W4A8`），就能直接把单步权重读量降到约 1/4。但如果并发拉高或上下文极长，KV Cache 访存和跨卡通信也可能反过来成为主瓶颈。
+2. **Prefill（并行处理整段输入，决定 TTFT）**：长输入时更容易卡在**计算吞吐**。沿用上面的 `4096 × 4096` 矩阵，如果一次并行处理 `1024` 个输入 token，同一份 `33.6 MB` 权重会被 1024 个 token 复用，计入激活读写后算术强度跃升到约 **683 FLOP/Byte**。此时单靠压缩权重（`W4A16`，算子仍以 BF16 矩阵乘执行）很难再加速计算；只有把激活也降到 8 位（`W4A8` 或 `W8A8`），并命中硬件更高吞吐的 INT8/FP8 矩阵指令，Prefill 才可能获得明显提速。
 
 ---
 
-### 1.2 整数量化的码值、步长与零点
+### 1.2 整数怎么表示小数：码值、步长、零点与裁剪
 
-有符号整数通常按**二进制补码**解释，最高位为 1 的码字表示负数。位宽决定存储能表示的范围，量化器再决定实际使用哪些码值。
+4 位或 8 位整数只能存离散的整数编号，要把连续小数放进去，只需要约定两个参数：**每一格代表多大的浮点跨度（步长 `scale`，记作 `s`）**，以及**浮点 `0` 落在哪一个整数编号上（零点 `zero-point`，记作 `z`）**。
+
+#### 为什么严格对称范围总会少 1 个码值？
+
+有符号整数按**二进制补码**编码，最高位为 1 表示负数，因此负数比正数多 1 个码值：
 
 | 目标格式 | 有符号存储范围 | 常见严格对称量化范围 | 留出的码值 |
 | --- | --- | --- | --- |
 | INT4 | `[-8, 7]`，共 16 个 | `[-7, 7]`，共 15 个 | `-8` |
 | INT8 | `[-128, 127]`，共 256 个 | `[-127, 127]`，共 255 个 | `-128` |
 
-浮点 0 占一个码值，因此偶数个码值无法同时包含 0 并让正负码值数量相同。有些实现使用完整的有符号码值范围来裁剪，且仍把零点设为 0。判断实际规则时应同时看 `qmin`、`qmax` 和零点。[ONNX INT4 与 INT8 类型定义](https://onnx.ai/onnx/api/classes.html#onnx.TensorProto) · [ONNX INT4 码值定义](https://onnx.ai/onnx/technical/int4.html)
+原因很简单：总共是偶数个码值（16 或 256），而 `0` 必须占掉 1 个，剩下的奇数个码值不可能正负平分。如果要求正负对称且 `z = 0`，就会空出 `-8` 或 `-128`。不过也有不少工程实现仍令 `z = 0`，但裁剪边界直接放宽到完整有符号范围 `[-8, 7]` 或 `[-128, 127]`（后文 MiniMax-M3.1 裁剪搜索就是如此）。核对某个脚本的真实规则时，必须同时看 `qmin`、`qmax` 和 `z`。[ONNX INT4 与 INT8 类型定义](https://onnx.ai/onnx/api/classes.html#onnx.TensorProto) · [ONNX INT4 码值定义](https://onnx.ai/onnx/technical/int4.html)
 
-#### 同一数组量化到对称 INT4 和 INT8
+#### 手算例 1：同一组数做对称 INT4 与对称 INT8
 
-**输入数组** `x = [-1, 0, 4]`。**目标** 分别输出对称 INT4 和对称 INT8，两次都采用零点 `z = 0` 和就近取整（Round to Nearest，RTN）。最大绝对值是 4，因此用 4 除以正侧最大码值，得到每一格代表多大的浮点数。
+假设有一行 3 个浮点数 `x = [-1, 0, 4]`，零点固定为 `z = 0`，采用最基础的**就近取整（Round to Nearest，RTN）**。因为最大绝对值是 `4`，我们用 `4` 除以正侧最大整数码值（INT4 为 `7`，INT8 为 `127`），得到每格的步长 `s`：
 
-| 目标 | 步长 `s` | 量化码值 `round(x / s)` | 反量化结果 `q × s` |
+| 目标 | 步长 `s` | 量化码值 `q = round(x / s)` | 反量化结果 `q × s` |
 | --- | --- | --- | --- |
 | 对称 INT4 `[-7, 7]` | `4/7 ≈ 0.571429` | `[-2, 0, 7]` | `[-1.142857, 0, 4]` |
 | 对称 INT8 `[-127, 127]` | `4/127 ≈ 0.031496` | `[-32, 0, 127]` | `[-1.007874, 0, 4]` |
 
-对 `-1`，INT4 先得到 `-1.75`，取整为 `-2`，再乘回 `4/7`。INT8 得到 `-31.75`，取整为 `-32`，再乘回 `4/127`。相同最大绝对值下，INT8 刻度更密，这个元素的绝对误差从约 0.143 降到约 0.008。
+看元素 `-1` 的还原过程：在 INT4 下，`-1 / (4/7) = -1.75`，就近取整得 `-2`，乘回 `4/7` 得到 `-1.142857`，误差约 `0.143`；在 INT8 下，`-1 / (4/127) = -31.75`，取整得 `-32`，乘回 `4/127` 得到 `-1.007874`，误差降到约 `0.008`。最大绝对值相同时，位宽越高、刻度越密，舍入误差越小。
 
-#### 同一数组量化到非对称 UINT4
+#### 手算例 2：为什么会有非对称量化（UINT4）？
 
-**输入数组**仍为 `x = [-1, 0, 4]`。**目标**是使用无符号 4 位码值 `[0, 15]` 做非对称仿射量化。这里把刻度覆盖在数据的实际区间 `[-1, 4]`。
+回头看上面的 `x = [-1, 0, 4]`：数据最小值只有 `-1`，但在对称 INT4 里，整个负半轴 `[-4, -1)` 对应的 5 个码值（`-7` 到 `-3`）全被闲置了。如果我们改用无符号 4 位码值 `[0, 15]`，把全部 16 个刻度紧贴在数据的真实区间 `[-1, 4]` 上，就是**非对称仿射量化**：
 
-1. **计算步长。** 16 个码值之间有 15 个间隔，因此 `s = (4 - (-1)) / 15 = 1/3`。
-2. **确定浮点 0 对应的码值。** 从 `-1` 到 0 要走 3 格，因此 `z = 3`。码值 0 对应 `-1`，码值 3 对应浮点 0。
-3. **量化和反量化。** `round(x / s) + z` 得到 `[0, 3, 15]`，逐项先减 3 再乘 `1/3`，得到 `[-1, 0, 4]`。
+1. **算步长**：16 个码值之间有 15 个间隔，`s = (4 - (-1)) / 15 = 1/3 ≈ 0.333333`（比对称 INT4 的 `0.571` 细了不少）。
+2. **找零点**：码值 `0` 对应最小值 `-1`，从 `-1` 走到浮点 `0` 需要 3 个步长，所以 `z = 3`（即码值 `3` 表示浮点 `0`）。
+3. **量化与反量化**：计算 `q = round(x / s) + z` 得到 `[0, 3, 15]`；还原时先减零点再乘步长 `(q - 3) × (1/3)`，正好恢复 `[-1, 0, 4]`。
 
-这组三个数恰好都落在刻度上。如果再加入 `1.1` 且其他参数不变，它会映射到码值 6，反量化为 1。非对称量化也可以用有符号码值，例如把整套码值和零点都减 8，得到 `q = [-8, -5, 7]`、`z = -5`，反量化数值相同。
+这三个数恰好都落在刻度上；如果数组里多一个 `1.1`，它会映射到 `round(1.1 / (1/3)) + 3 = 6`，反量化为 `(6 - 3) × (1/3) = 1`。非对称量化也可以用有符号存储，只需把码值和零点同时减 `8`（得到 `q = [-8, -5, 7]`、`z = -5`），反量化数值完全不变。
+
+统一写成标准仿射量化公式（令 `z = 0` 即退化为对称量化）：
 
 <div class="formula-card">
   <div class="formula-body">
@@ -155,13 +162,27 @@ title: 海光 one-click-quant 技术笔记
   </div>
 </div>
 
-常见非对称 min/max 实现先让拟合区间覆盖 0，再以区间长度除以码值跨度，最后计算并裁剪零点 `z = round(qmin - xmin/s)`。若零点需要舍入，区间两端也可能有误差。对称权重的 `z = 0` 省去了权重零点带来的补偿项，实际性能取决于后端算子。[整数仿射量化](https://arxiv.org/abs/1712.05877)
+**工程取舍：既然非对称刻度更细，为什么大模型权重普遍用对称量化（`z = 0`）？**  
+把反量化表达式代进矩阵点积就会看到代价：
 
-#### 裁剪误差与 MiniMax-M3.1 的步长精修
+<div class="formula-card">
+  <div class="formula-body">
+    $$\sum_k x_k \cdot (q_k - z) s = s \sum_k x_k q_k - s z \sum_k x_k$$
+  </div>
+</div>
 
-一组权重中少数极值可能把步长拉大。缩小拟合范围会让区间内的数舍入得更细，也会让超出边界的数被截断。选择裁剪阈值时，可以比较反量化后的平方误差之和。对同一个通道，最小化平方误差和与最小化均方误差会选出同一个结果。
+只要权重零点 `z ≠ 0`，每次矩阵乘都必须额外计算一项输入激活求和 `-s·z·∑ x_k` 来做零点补偿，增加了存储和算子开销；而大模型线性层的权重分布通常近似关于 0 对称，省掉零点的精度损失很小，收益却非常直接。实际非对称 min/max 实现还会先让区间包含 `0`，再按 `z = round(qmin - xmin/s)` 取整裁剪（零点本身舍入也可能引入端点误差）。[整数仿射量化](https://arxiv.org/abs/1712.05877)
 
-MiniMax-M3.1 的脚本先以逐通道 `absmax / 7` 为起点，再比较多组裁剪比例。选出当前码值后，把它们暂时固定，只调整同一个步长 `s`，让整行重建值 `q × s` 尽量贴近原始权重 `w`。这就是**最小二乘**。给定 `q` 后，可以把平方误差对 `s` 求导并令导数等于 0，直接算出结果，这就是**闭式**。
+#### 为什么要裁剪极值：从 MSE 搜索到 MiniMax-M3.1 的步长精修
+
+前面都直接按最大绝对值 `absmax` 算步长。但在真实权重里，如果一行 4096 个数中有 4095 个都在 `[-1, 1]`，只有 1 个极值是 `8`，硬按 `absmax = 8` 算步长会让绝大多数正常权重都挤在少数几个刻度上，整体舍入误差很大。
+
+解决办法是**适当缩小拟合范围（裁剪，Clipping）**：主动把少数极端值截断在边界上（引入一点截断误差），换取区间内绝大多数数值拥有更细的刻度（大幅降低舍入误差）。究竟裁掉多少最划算？直接比较反量化后的平方误差之和 `∑ (w_i - s·q_i)²`（对同一通道，最小化平方误差和与最小化均方误差 MSE 等价）。
+
+本仓 `MiniMax-M3.1` 量化脚本在逐通道 INT4 上进一步做了一步**闭式最小二乘精修**：
+
+1. 先以 `absmax / 7`（`clamp(-7, 7)`）作基线，再遍历 17 组裁剪比例（`0.98` 到 `0.40`，裁剪候选放宽到 `clamp(-8, 7)` 并使用银行家舍入 `round_even`），挑出平方误差最小的候选。
+2. 拿到当前整数码值 `q` 后，把 `q` 暂时固定，反过来问：“不改整数码值，只微调同一个步长 `s`，哪个 `s` 能让重建值 `q × s` 离原始权重 `w` 的平方误差之和最小？”把 `∑ (w_i - s·q_i)²` 对 `s` 求导并令导数为 0，直接解出一步到位的最优步长（这就是“闭式最小二乘”）：
 
 <div class="formula-card">
   <div class="formula-body">
@@ -169,49 +190,65 @@ MiniMax-M3.1 的脚本先以逐通道 `absmax / 7` 为起点，再比较多组�
   </div>
 </div>
 
-例如，**输入一行权重** `w = [0.9, -1.8, 3.2]`，**目标**是用共享步长反量化 INT4。若当前 `s = 1`，得到 `q = [1, -2, 3]`，平方误差和是 `0.09`。固定这组码值，代入公式得到 `s* = (0.9 + 3.6 + 9.6)/(1 + 4 + 9) = 14.1/14 ≈ 1.00714`，误差降到约 `0.08929`。脚本还会用新步长重新量化和评估，只接受误差下降的候选，最多精修两轮。源码用 FP64 提高近似并列候选的比较稳定性。[MiniMax-M3.1 量化源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py)
+拿 3 个数手算验证一下：设某行权重 `w = [0.9, -1.8, 3.2]`，若当前候选步长 `s = 1`，量化码值为 `q = [1, -2, 3]`，此时平方误差之和为 `(1 - 0.9)² + (-2 + 1.8)² + (3 - 3.2)² = 0.09`。固定 `q = [1, -2, 3]` 代入公式，得 `s* = (0.9 + 3.6 + 9.6) / (1 + 4 + 9) = 14.1 / 14 ≈ 1.00714`，重建误差降到约 `0.08929`。脚本随后还会用 `s*` 重新取整并评估，只在误差严格下降时采纳，最多精修两轮；整个搜索过程使用 `FP64`，避免近似并列的候选在 CPU 与 HCU 上因浮点舍入差异选出不同结果。[MiniMax-M3.1 量化源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py)
 
 ---
 
-### 1.3 整数、浮点与低比特存储格式
+### 1.3 不止整数：低比特浮点（FP8 / FP4 / MXFP4 / NVFP4）与两套 INT4 打包契约
 
-#### E2M1 的四个位
+初学者常会问：**既然已经有了 INT4 和 INT8，为什么还要造 FP4 和 FP8？**
 
-浮点位布局里的 **S** 是 **Sign**（符号），**E** 是 **Exponent**（指数），**M** 是 **Mantissa**（尾数，准确说这里存的是有效数的小数部分）。**E2M1** 有 1 位符号、2 位指数、1 位尾数，共 4 位。指数先按无符号整数读取，再扣除偏置。E2M1 的指数偏置是 1。
+区别在于刻度分布。整数乘以同一个 `scale` 后，所有相邻刻度之间的间距完全一样；而大模型权重的数值分布通常在 `0` 附近非常密集，越往两边越稀疏。浮点数自带**指数位**，能把刻度安排成**靠近 `0` 更密、远离 `0` 更疏**，更贴合权重的钟形分布（前提是目标硬件具备对应的浮点计算或解码算子）。
 
-- `0 | 10 | 1` 的符号为正，指数位 `10₂ = 2` 对应实际指数 `2 − 1 = 1`，尾数位 `1` 贡献 `1/2`，数值是 `(1 + 1/2) × 2¹ = 3`。把符号位改为 1，得到 `-3`。
-- 指数位为 `00` 时使用次正规数规则，省去有效数前面的隐含 1。于是 `0 | 00 | 1` 表示 `0.5 × 2⁰ = 0.5`，`0 | 00 | 0` 表示 0。
+#### 看懂 4 位浮点 E2M1 与 8 位浮点 FP8
 
-E2M1 的非负数值是 `0、0.5、1、1.5、2、3、4、6`。同一组 INT4 码值乘同一个 scale 后仍等距，而这些浮点码值相邻间隔会改变。两种格式的误差取决于数据分布和 scale 的选择。[ONNX E2M1 编码表](https://onnx.ai/onnx/technical/float4.html)
+浮点位布局用 `S / E / M` 三个字母表示：**S** 是符号位（Sign），**E** 是指数位（Exponent），**M** 是尾数位（Mantissa，存放有效数的小数部分）。
 
-**E4M3FN** 是 1 位符号、4 位指数和 3 位尾数。按 ONNX 的命名说明，**FN** 表示只用有限数表示数值范围（没有正负无穷），同时保留 **NaN**（Not a Number，非数值）编码。最大有限正值是 448。格式名描述的是单个 FP8 数的编码，模型还可以额外为一组 FP8 权重存 scale。[ONNX FP8 格式](https://onnx.ai/onnx/technical/float8.html)
+先看最小的 4 位浮点 **E2M1**（1 位符号 + 2 位指数 + 1 位尾数，指数偏置 `bias = 1`）：
 
-#### FP4、MXFP4 与 NVFP4 的缩放层级
+- **正规数（指数位非 `00`）**：有效数隐含前导 `1`，数值为 `(-1)^S × (1 + M/2) × 2^(E - 1)`。例如 `0 | 10 | 1`：符号为正，指数 `10₂ = 2` 减去偏置 1 得实际指数 `1`，尾数 `1` 表示小数部分 `1/2`，数值为 `(1 + 1/2) × 2¹ = 3`；符号位改 1 就是 `-3`。
+- **次正规数（指数位为 `00`）**：省去隐含 `1`，指数固定为 `2^(1 - bias) = 2⁰`。因此 `0 | 00 | 1` 表示 `0.5 × 2⁰ = 0.5`，`0 | 00 | 0` 表示 `0`。
 
-**FP4** 表示 4 位浮点，具体数值由格式定义。这里讨论的是 E2M1。**MXFP4** 和 **NVFP4** 都用 E2M1 表示单个元素，同时规定一组数如何共享 scale。若解码得到某个元素的 E2M1 值为 3，且该块的有效 scale 为 2，恢复的权重就是 6。
+把全部 8 个非负组合列出来，E2M1 只能表示 `0、0.5、1、1.5、2、3、4、6`（加上负号共 16 个编码，全部为有限数，没有无穷大也没有 NaN）。可以看到，0 到 2 之间间距是 `0.5`，2 到 4 之间变成 `1`，4 到 6 之间变成 `2`——越靠近 0 分辨率越高。[ONNX E2M1 编码表](https://onnx.ai/onnx/technical/float4.html)
+
+再看常用的 8 位浮点 **FP8 E4M3FN**（1 位符号 + 4 位指数 + 3 位尾数，`bias = 7`）：按 ONNX 规范，**FN** 表示只编码有限数（没有正负无穷）并保留 **NaN**，最大有限正值是 `448`。在 ROCm / DCU 生态里，部分老平台或框架还会遇到 **E4M3FNUZ** 变体（`bias = 8`，去掉负零，最大正值 `240`），第 3 章转换不同源权重时需要注意核对具体是哪一种变体。[ONNX FP8 格式](https://onnx.ai/onnx/technical/float8.html)
+
+#### FP4、MXFP4 与 NVFP4 是什么关系？
+
+单个 E2M1 能表示的动态范围很窄（非零最小值 `0.5`，最大值 `6`），直接存一整张权重矩阵很容易溢出或下溢。所以工程上必须**把元素切成很小的块，每块共享一个 scale**——按分组大小和 scale 编码的不同，就分出了 **MXFP4** 和 **NVFP4**：
+
+- **MXFP4**（OCP Microscaling 规范）：每 **32** 个 E2M1 元素共享 1 个 8 位纯指数 scale（`E8M0`，没有尾数，有效 scale 一定是 2 的整数次幂）。
+- **NVFP4**（NVIDIA 规范）：每 **16** 个 E2M1 元素共享 1 个 8 位 `FP8 E4M3` 分块 scale（带尾数、缩放更精细），整个张量再额外配一个 `FP32` 全局 scale。
+
+举个最简单的反量化例子：如果某个元素的 E2M1 解码值为 `3`，所在块的有效 scale 为 `2`，还原出的权重就是 `3 × 2 = 6`。常见浮点与整数格式汇总如下：
 
 | 格式 | 数值编码 | 分组或 scale 规则 |
 | --- | --- | --- |
-| FP32 | `1S + 8E + 23M` | 单个数自带指数。常用于参考计算或部分 scale。 |
-| FP16 | `1S + 5E + 10M` | 单个数自带指数。与 BF16 相比，正常数的指数范围更窄，有效位更多。 |
-| BF16 | `1S + 8E + 7M` | 单个数自带指数。指数位数与 FP32 相同，尾数位更少。 |
-| FP8 E4M3FN | `1S + 4E + 3M`，最大有限值 448 | 额外 scale 的形状由 checkpoint 或算子定义，可以逐通道或逐块。 |
-| INT8 | 有符号整数 `[-128, 127]` | 本仓部分 W8A8 示例中，权重按输出通道、激活按 token 配 scale。 |
-| INT4 | 有符号整数 `[-8, 7]` | scale 与打包布局由目标加载器和算子约定。 |
-| FP4 E2M1 | `1S + 2E + 1M` | 单个元素的编码。额外 scale 由具体格式或实现规定。 |
-| MXFP4 | E2M1 元素 | 典型布局每 32 个值共用一个 E8M0 scale。E8M0 没有尾数，有效 scale 是 2 的幂。 |
-| NVFP4 | E2M1 元素 | 典型 1D 布局每 16 个值共用一个 E4M3 scale，再配一个张量级 FP32 scale。部分权重路径可用二维块。 |
+| FP32 | `1S + 8E + 23M` | 单个数自带指数。常用于参考计算、累加器或全局 scale。 |
+| FP16 | `1S + 5E + 10M` | 单个数自带指数。相比 BF16 指数范围更窄、尾数精度更高。 |
+| BF16 | `1S + 8E + 7M` | 单个数自带指数。指数位宽与 FP32 相同，不易溢出，常作大模型默认存储精度。 |
+| FP8 E4M3FN | `1S + 4E + 3M`，最大有限值 448 | 单个元素的编码；模型通常会再配逐通道或二维分块 scale（另需区分 `E4M3FNUZ`，最大 240）。 |
+| INT8 | 有符号整数 `[-128, 127]` | 本仓 W8A8 示例中通常权重逐输出通道、激活逐 token 配 scale。 |
+| INT4 | 有符号整数 `[-8, 7]` | 无原生硬件字节类型，打包布局与 scale 约定由目标 loader 和算子决定。 |
+| FP4 E2M1 | `1S + 2E + 1M`，最大有限值 6 | 单个 4 位元素的编码，全 16 码字均有限（无 Inf/NaN）。 |
+| MXFP4 | E2M1 元素 | 典型布局每 32 个值共用 1 个 `E8M0` scale（2 的幂）。 |
+| NVFP4 | E2M1 元素 | 典型 1D 布局每 16 个值共用 1 个 `E4M3` 分块 scale，再配 1 个张量级 `FP32` 全局 scale。 |
 
-打包后还要核对 scale 的乘除方向。以 MiniMax-M3.1 源 checkpoint 为例，脚本先解码 E2M1，再乘分块 scale、除以存储的 `weight_global_scale`。其他格式可能直接存储全局乘数。字段名、张量形状和源码解码公式需要一起核对。[OCP MX 规范](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf) · [NVIDIA NVFP4 格式说明](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/) · [MiniMax 源权重解码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py)
+读取外部已量化权重时，除了看格式名，还必须核对 **scale 是乘还是除**。以 MiniMax-M3.1 源 checkpoint 为例，源码解码 NVFP4 的公式是 `e2m1 × block_scale / weight_global_scale`（全局 scale 做除法），而另一些格式可能直接存乘数。字段名、张量形状和解码公式必须对照源码一起确认。[OCP MX 规范](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf) · [NVIDIA NVFP4 格式说明](https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/) · [MiniMax 源权重解码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py)
 
-#### 同一组 INT4 码值的两种打包方式
+#### 同样的 INT4 码值，落盘打包有两套互不兼容的契约
 
-设两个权重的**量化码值**都是 `[-2, 3]`，有效步长是 `0.5`，目标反量化值都是 `[-1, 1.5]`。
+量化算法决定了把浮点权重变成哪些 `[-8, 7]` 整数，但**磁盘和内存里没有原生的 4 位数据类型**，必须把多个 4 位码值拼进 `int8` 或 `int32` 容器里。即使量化算出的整数完全一致，如果导出脚本和推理加载器对打包规则的理解不同，推理时就会解包错位或数值缩放出错。
 
-- **compressed-tensors 的 pack-quantized。** 每个码值先加 8，得到 `[6, 11]`，第一个放 32 位字的最低 4 位，第二个放紧邻的高 4 位。解包时减回 8，再乘 `0.5`。这个 `+8` 属于存储编码，有效量化零点仍为 0。
-- **本仓 SlimQuant 的 nibble-pair。** `-2` 的 4 位补码是 `1110`，`3` 是 `0011`，两者按偶数索引在高半字节打成 `0xE3`。对应算子将码值按高四位展开为 `[-32, 48]`，所以保存的 scale 是 `0.5/16 = 0.03125`，还原仍为 `[-1, 1.5]`。
+假设相邻两个权重的量化码值是 `[-2, 3]`，有效步长是 `0.5`，正确反量化结果应为 `[-1, 1.5]`。在 `one-click-quant` 中，这两套契约分别这样存盘：
 
-两种方案都可以使用相同的 INT4 量化结果。检查兼容性时要看**半字节顺序、符号编码、scale 约定和目标 loader**，仅凭 checkpoint 张量 dtype 为 `int8` 或 `int32` 无法判断。[GLM 打包源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/glm/quantize_glm5_3_int4_channel.py) · [MiniMax SlimQuant 导出](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py)
+- **契约 A：`compressed-tensors` 的 `pack-quantized`（如 GLM-5.3 / Hy4）**  
+  先把每个有符号 4 位码值加 `8`，平移到无符号 `[0, 15]`，于是 `[-2, 3]` 变成 `[6, 11]`；再沿输入维 `K` 每 8 个拼进 1 个 `int32`：**索引小的放低 4 位**（`q0+8` 在 `bits 3..0`，`q1+8` 在 `bits 7..4`，依此类推）。解包时减回 `8` 再乘 `0.5`。这里的 `+8` 只是打包存储偏置，有效量化零点仍然是 `0`；`weight_scale` 直接保存 `0.5`（落盘 dtype 视脚本与加载器而定，例如 GLM-5.3 INT4 为 `bf16`）。
+- **契约 B：本仓 `SlimQuant` 的 `nibble-pair`（如 Kimi-K3 / MiniMax-M3.1）**  
+  不加 8，直接取 4 位补码：`-2` 是 `1110`，`3` 是 `0011`，每 2 个拼进 1 个 `int8` 字节，且**偶数索引放在高 4 位、奇数索引放在低 4 位**，打成 `0xE3`。  
+  **为什么要把存盘的 `weight_scale` 预先除以 16（存成 `0.5 / 16 = 0.03125`）？** 因为推理算子把 1 个 `int8` 字节拆成两个有符号 `int8` 参与矩阵乘时，只需对偶数元素做 `b & 0xF0`、对奇数元素做 `b << 4`，把 4 位补码直接留在 `int8` 的高 4 位——符号位天然对齐到 bit 7，免去了算术右移和符号扩展指令。高 4 位展开相当于把码值放大了 16 倍（`[-2, 3]` 展开成 `[-32, 48]`），提前在离线 `weight_scale` 中除以 16，乘起来正好抵消，零运行时开销还原 `[-1, 1.5]`。
+
+排障时可以记住一条速查反差：**MXFP4、NVFP4 和 `compressed-tensors` 都是把偶数索引放在低 4 位；唯独 `SlimQuant` 是把偶数索引放在高 4 位，并且 `weight_scale` 预先除以 16。** 仅凭 safetensors 里张量 dtype 是 `int8` 还是 `int32` 无法判断兼容性，必须同时核对半字节顺序、符号编码、scale 约定和目标 loader。[GLM 打包源码](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/glm/quantize_glm5_3_int4_channel.py) · [MiniMax SlimQuant 导出](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/minimax/quantize_minimax_m31_native.py)
 
 <div class="visual-card">
   <div class="visual-card-head">
@@ -240,11 +277,11 @@ E2M1 的非负数值是 `0、0.5、1、1.5、2、3、4、6`。同一组 INT4 码
       <text x="8" y="82" class="sub">MXFP4 (u8)</text>
       <rect x="116" y="67" width="106" height="22" rx="4" fill="var(--fp4-bg,#ede9fe)" stroke="var(--border,#e5e7eb)"/><text x="169" y="82" class="bit" fill="var(--fp4-fg,#6d28d9)">High: w[2i+1]</text>
       <rect x="226" y="67" width="100" height="22" rx="4" fill="var(--fp4-bg,#ede9fe)" stroke="var(--border-strong,#d1d5db)"/><text x="276" y="82" class="bit" fill="var(--fp4-fg,#6d28d9)">Low: w[2i]</text>
-      <text x="338" y="82" class="sub">+ 每32元素共享 E8M0: s=2^(val-127) · E2M1={±0,0.5,1,1.5,2,3,4,6}</text>
+      <text x="338" y="82" class="sub">+ 每32元素共享 E8M0: s=2^(val-127) · E2M1=±{0,0.5,1,1.5,2,3,4,6}</text>
 
       <line x1="8" y1="104" x2="852" y2="104" stroke="var(--border,#e5e7eb)"/>
 
-      <text x="8" y="128" class="lbl">2. INT4 契约 A：compressed-tensors pack-quantized（int32 8-in-1，升序 nibble，+8 偏置）</text>
+      <text x="8" y="128" class="lbl">2. INT4 契约 A：compressed-tensors pack-quantized（int32 8-in-1，低位放小索引，+8 偏置）</text>
       <text x="8" y="156" class="sub">int32 [N, K/8]</text>
       <g transform="translate(116,140)">
         <rect x="0"   y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/><text x="41"  y="17" class="bit" fill="var(--int4-fg,#92400e)">b31..28 q7+8</text>
@@ -256,7 +293,7 @@ E2M1 的非负数值是 `0、0.5、1、1.5、2、3、4、6`。同一组 INT4 码
         <rect x="510" y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/><text x="551" y="17" class="bit" fill="var(--int4-fg,#92400e)">b7..4   q1+8</text>
         <rect x="595" y="0" width="82" height="26" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border-strong,#d1d5db)"/><text x="636" y="17" class="bit" fill="var(--int4-fg,#92400e)">b3..0   q0+8</text>
       </g>
-      <text x="116" y="182" class="sub">键名：.weight_packed (int32) + .weight_scale (s_target) + .weight_shape (int64) · 有效零点仍为 0</text>
+      <text x="116" y="182" class="sub">键名：.weight_packed (int32) + .weight_scale (bf16/fp32) + .weight_shape (int64) · 有效零点为 0</text>
 
       <line x1="8" y1="198" x2="852" y2="198" stroke="var(--border,#e5e7eb)"/>
 
@@ -274,80 +311,103 @@ E2M1 的非负数值是 `0、0.5、1、1.5、2、3、4、6`。同一组 INT4 码
 
 <div class="callout danger">
   <div class="callout-title">高频陷阱 · MXFP4 E8M0 解码不可重复减 2</div>
-  <p><code>kimi_k3_mxfp4_to_int4.py</code> 源码专门提醒：MXFP4 存储的 E8M0 字节已直接代表反量化指数 \(s = 2^{\text{val} - 127}\)。FP4 范围对齐只在源权重生成 scale 时执行一次，离线解码还原 FP32 时若再减 2，会导致权重整体缩小 4 倍。</p>
+  <p>FP4 E2M1 的最大正规指数为 <code>e_max = 2</code>（最大幅值 <code>6 = 1.5 × 2²</code>），按 OCP MX 规范，源权重在编码生成 E8M0 字节时已经减去过一次 2（即 <code>val = floor(log2(absmax)) - 2 + 127</code>）。因此离线解码还原 FP32 时，存储的 E8M0 字节已直接对应反量化缩放因子 \(s = 2^{\text{val} - 127}\)，不可再减 2，否则权重会整体缩小 4 倍。阅读 <a href="https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/examples/kimi/kimi_k3_mxfp4_to_int4.py"><code>kimi_k3_mxfp4_to_int4.py</code></a> 时需注意：其文件头注释仍留着旧写法 <code>2^(value - 127 - 2)</code>，实际以 <code>decode_mxfp_scale</code> 函数中的 <code>val - 127</code> 为准。</p>
 </div>
 
 ---
 
-### 1.4 从权重矩阵到推理算子的 scale 流程
+### 1.4 哪些数共用一个 scale：量化粒度、算子约束与常见 W/A 组合
 
-权重粒度决定**哪些元素共享一个 scale**。以线性层权重 `W[N,K]` 为例，`N` 是输出通道数，`K` 是输入特征数。分组做在实际量化的逻辑矩阵上，张量如果经过转置、融合或打包，要用加载器约定还原对应关系。
+选定了数值格式后，下一个问题是**把权重矩阵拆成多大一块来共享一个 `scale`**。
 
-| 粒度 | 哪些数共享 scale | 权重 scale 的逻辑形状 |
+如果整张矩阵只用 1 个 `scale`（Per-tensor），只要矩阵里有一行数值特别大，其他所有行的刻度都会被拉粗；如果拆得越细（按输出通道、按小组、按二维块），精度越高，但 scale 的存储开销和底层矩阵乘算子的复杂度也会随之上升。
+
+以线性层权重 `W[N, K]` 为例（`N` 为输出通道数，`K` 为输入特征数，推理计算 `Y = X Wᵀ`）：
+
+| 粒度 | 哪些元素共享一个 scale | 权重 scale 的逻辑形状 |
 | --- | --- | --- |
-| Per-tensor | 整张矩阵 | 标量 |
-| Per-output-channel | 每个输出通道的一整行 | `[N,1]` |
-| Per-group | 每行沿 `K` 每 `G` 个值一组 | `[N, ceil(K/G)]` |
+| Per-tensor | 整张权重矩阵 | 标量 |
+| Per-output-channel | 每个输出通道的一整行 | `[N, 1]` |
+| Per-group | 每行沿输入维 `K` 每 `G` 个值一组 | `[N, ceil(K/G)]` |
 | 二维 Per-block | 每个 `Bₙ × Bₖ` 矩形块，跨多行多列 | `[ceil(N/Bₙ), ceil(K/Bₖ)]` |
 
-一些格式把一维分组也叫 block，例如 MXFP4 的 32 元素块。因此看到 `block` 要继续确认维度与块尺寸。
+注意命名上的歧义：不少格式也会把一维分组称作 `block`（例如 MXFP4 的 32 元素块），因此看到 `block` 时必须确认它是一维还是二维，以及具体的块尺寸。另外，分组定义在逻辑矩阵 `W[N, K]` 上，如果权重经过转置、融合或打包，需按加载器约定还原对应维度。
 
-#### 同一权重矩阵的逐通道与二维分块
+#### 手算对比：scale 总数一样，为什么分组方向不同结果也不同？
 
-**输入**是一张浮点矩阵。**目标**是分别量化到逐输出通道 INT4 和 `2×2` 分块 INT4，均用 `[-7,7]` 与 `absmax/7`。下方竖线标出块边界。
+看一张 `2 × 4` 的权重矩阵（竖线表示 `2 × 2` 分块边界），分别做逐输出通道 INT4 和 `2 × 2` 二维分块 INT4（都用 `[-7, 7]` 与 `absmax / 7`）：
 
 ~~~text
 W = [ 1   -2  |  4   -8 ]
     [ 0.5 -1  |  2   -4 ]
 ~~~
 
-- **逐通道**有两个 scale，分别是 `8/7` 和 `4/7`。第一行的 `-2` 用 `8/7` 量化为 `-2`，反量化为 `-16/7 ≈ -2.286`。
-- **二维分块**也有两个 scale，但属于左右两个块，分别是 `2/7` 和 `8/7`。第一行的 `-2` 属于左块，量化为 `-7`，正好反量化为 `-2`。可见即使 scale 的总数一样，分组轴不同也会得到不同结果。
+- **逐输出通道（按行分）**：共 2 个 scale，第 1 行最大绝对值为 8（`s = 8/7`），第 2 行最大绝对值为 4（`s = 4/7`）。第 1 行的 `-2` 受同行的 `-8` 拖累，量化成 `-2`，反量化为 `-16/7 ≈ -2.286`。
+- **二维分块（按左右块分）**：同样共 2 个 scale，但左块最大绝对值是 2（`s = 2/7`），右块最大绝对值是 8（`s = 8/7`）。第 1 行的 `-2` 落在左块里，量化成 `-7`，反量化正好等于 `-2`。
 
-#### scale 在转换和推理中的位置
+哪怕 scale 的总数量完全相同，只要分组轴和数值分布方向对得上，误差就会明显不同。
 
-1. **读取源权重。** 若输入已经是二维 block FP8，逐块按源格式解码。检查块大小、scale 的乘除语义、scale 的形状和尾块的有效范围。若输入是一张 BF16/FP16 矩阵，可以直接进入目标量化。
-2. **按目标布局重算 scale。** 例如把 block FP8 转为 channel INT8，要读取同一输出行跨越的各个源块，先按各自 scale 恢复该行的近似浮点值，再用整行的统计量计算一个新的 INT8 scale。源格式损失的信息在这一步无法找回。
-3. **导出并由引擎加载。** 导出码值、scale、打包张量形状及格式配置。运行时某些后端在 GEMM 内解码并缩放，有些先解包或反量化。以对称 W8A8 为例，若每个 token 一个激活 scale、每个输出通道一个权重 scale，这两个因子可以在每个输出的整数累加后应用。若 scale 沿 GEMM 的累加维 `K` 变化，则通常需要按块缩放部分累加结果，或在计算前完成对应解码缩放。[仓库分块转逐通道模板](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/w8a8_block_cast_channel.py)
+#### 关键算子约束：为什么仓库常把更细的 `128×128 block FP8` 转成 `per-channel INT8/INT4`？
 
-**粒度和计算时间是两个维度。** Per-token 表示激活的每个 token 共用一组 scale。动态量化表示在推理时根据当前激活计算 scale，静态激活量化则用校准阶段确定的 scale。部署中还要单独核对 KV Cache 格式和累加精度。
+初学者看到本仓很多模板把源模型的 `128×128 block FP8` 转成 `per-channel INT8/INT4` 时，往往会疑惑：**分块明明更细，为什么反倒要转成更粗的逐通道？**
+
+看一眼单个输出元素的整数点积公式就能明白。假设输入激活按 token 共享 `s_x`，权重按输出通道共享 `s_w`：
+
+<div class="formula-card">
+  <div class="formula-body">
+    $$\sum_{k=1}^{K} \bigl(s_x \cdot q_{x,k}\bigr)\bigl(s_w \cdot q_{w,k}\bigr) \;=\; s_x s_w \sum_{k=1}^{K} q_{x,k} q_{w,k}$$
+  </div>
+  <div class="formula-foot">
+    <span>只要 <code>s_x</code> 和 <code>s_w</code> 都不随累加维 <code>k</code> 变化，就可以完整提到求和号外面：矩阵乘核心只需做纯整数累加，最后在输出阶段（epilogue）统一乘一次 <code>s_x · s_w</code>。</span>
+  </div>
+</div>
+
+反过来，如果权重 scale 沿累加维 `K` 变化（如 Per-group 或二维 Per-block），`s_w` 就不能提到求和号外面——算子要么在 `K` 维循环内部每算完一个小块就停下来乘一次 scale 累加到浮点结果里，要么在进入矩阵乘之前提前反量化。这正是海光仓库将分块 FP8 重编码为逐通道 INT8/INT4 的工程取舍：放弃一部分静态分块精度，换取 scale 统一移到 GEMM 输出阶段，直接命中 DCU/HCU 上现有的高效融合算子。[仓库分块转逐通道模板](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/w8a8_block_cast_channel.py)
+
+对于**激活 `A`**，还需要把**粒度**和**计算时机**分开看：
+- **粒度**（如 Per-token）：指激活中每个 token 的一整条向量共享一个 scale。
+- **时机**（动态 vs 静态）：**动态量化**是在推理现场根据当前激活实时求最大值算 scale，精度稳但多一次统计归约；**静态量化**是用校准集提前定死激活 scale，省掉现场统计，但如果线上输入分布漂移容易精度下降。
 
 #### 常见权重与激活组合
 
-| 方案 | 权重 `W` | 运行时激活 `A` | 一句话定位 |
+| 方案 | 权重 `W` | 运行时激活 `A` | 适用定位 |
 | --- | --- | --- | --- |
-| <span class="badge badge-int4">INT4 W4A16</span> | 离线 INT4 权重 + scale | 保持 `BF16` / `FP16` | 保留浮点激活。性能取决于权重解码与 GEMM 的实现。 |
-| <span class="badge badge-int4">INT4 W4A8</span> | 离线逐通道 INT4 + scale | 动态逐 token `INT8` | **本仓大 MoE 主力**：既有 4-bit 显存压缩，又能吃 INT8 矩阵算力。 |
-| <span class="badge badge-int8">INT8 W8A8</span> | 离线逐通道 INT8 + scale | 动态或静态 `INT8` | **稳妥高精度低比特**：适合共享专家、Dense MLP、敏感 Attention 与通用模型。 |
-| <span class="badge badge-fp8">FP8 W8A8</span> | 离线 FP8 E4M3 + scale | 动态或分块 `FP8` | 权重和激活均用 FP8 路径，需确认格式、scale 粒度和算子支持。 |
-| <span class="badge badge-fp4">MXFP4 W4A4</span> | 4-bit E2M1 + E8M0 scale | MXFP4 激活 | 权重与激活均按 MXFP4 执行。仅导出 MXFP4 权重不能确认激活路径。 |
+| <span class="badge badge-int4">INT4 W4A16</span> | 离线 INT4 权重 + scale | 保持 `BF16` / `FP16` | 显存压缩幅度大、激活零量化误差；主要缓解低并发 Decode 带宽压力，Prefill 仍走浮点矩阵乘。 |
+| <span class="badge badge-int4">INT4 W4A8</span> | 离线逐通道 INT4 + scale | 动态逐 token `INT8` | **本仓大 MoE 主力**：兼具 4-bit 显存压缩与 INT8 矩阵乘算力。 |
+| <span class="badge badge-int8">INT8 W8A8</span> | 离线逐通道 INT8 + scale | 动态或静态 `INT8` | **稳妥的 8-bit 方案**：适合共享专家、Dense MLP、敏感 Attention 与通用模型。 |
+| <span class="badge badge-fp8">FP8 W8A8</span> | 离线 FP8 E4M3 + scale | 动态或分块 `FP8` | 权重与激活均走 FP8 路径，部署前须确认变体（E4M3FN/FNUZ）、scale 粒度与卡型支持。 |
+| <span class="badge badge-fp4">MXFP4 W4A4</span> | 4-bit E2M1 + E8M0 scale | MXFP4 激活 | 权重与激活均按 MXFP4 执行；仅导出 MXFP4 权重不代表激活必然走 4-bit。 |
 
-> **如何读懂一句完整的量化描述？** 以“**逐输出通道、对称、RTN、INT4 W4A8**”为例，它其实只是把四个独立维度拼在一起：scale 粒度（逐输出通道）+ 零点规则（对称 `z=0`）+ 选值算法（直接取整 RTN）+ 权重与激活位宽（权重 INT4、激活 INT8）。
+> **如何拆解一句完整的量化描述？** 遇到“**逐输出通道、对称、RTN、INT4 W4A8**”这样的长词时，拆成四个独立维度就能立刻读懂：**scale 粒度**（逐输出通道）+ **零点规则**（对称 `z = 0`）+ **选值算法**（直接取整 RTN）+ **权重与激活位宽**（权重 INT4、激活 INT8）。部署时再额外核对 KV Cache 格式与累加精度即可。
 
 ---
 
-### 1.5 量化误差、校准与常用算法
+### 1.5 为什么直接取整会掉点：离群值、主流 PTQ 算法与混合精度
 
-按介入阶段分，量化有两条路线：**QAT（量化感知训练）**在模型训练阶段就模拟量化误差，精度上限高但训练成本极贵；**PTQ（训练后量化）**直接拿训练好的模型离线压缩，几分钟到几小时就能完成，是 `one-click-quant` 的核心路线。部分 PTQ 方法会拿几百条代表性文本跑一遍前向来观察激活分布，这批文本叫做**校准集（Calibration Dataset）**。
+按介入模型生命周期的阶段，量化分两条路线：
+- **QAT（Quantization-Aware Training，量化感知训练）**：在训练或继续训练阶段模拟量化误差并更新参数，精度损失通常更小，但需要高昂的重训练算力与数据成本。
+- **PTQ（Post-Training Quantization，训练后量化）**：拿到训练好的权重直接离线压缩，几分钟到几小时即可完成，是 `one-click-quant` 的核心路线。其中部分方法会用几百条代表性样本做前向传播来收集激活统计信息（不更新训练目标），这批样本称为**校准集（Calibration Dataset）**。
 
-#### 激活离群值与量化误差
+#### 激活离群值为什么会拉垮量化精度？
 
-某些模型的激活通道会反复出现远大于其他通道的值。如果整个向量共用一个基于最大绝对值的 scale，少数离群值会增大步长，使许多幅值较小的激活落到 0 或相邻少量码值上。可以对照激活分布、重建误差和任务指标，判断是否需要调整粒度、做校准或保留敏感层的精度。
+在大模型中，经常会出现固定几个激活通道的幅值比其余通道大几十倍的现象（称为**离群值，Outliers**）。如果整条 token 向量共用一个按最大绝对值算出的 scale，这几个极端尖峰会把步长拉大几十倍，导致其余 99% 幅值较小的正常激活全部落到 `0` 或相邻的极少数整数码值上，大量有效信息丢失。
+
+缓解这个问题的一类核心思路是**等价变换（Equivalent Transformation）**：在不改变浮点矩阵乘结果的前提下，提前调整激活和权重的数值分布，让两边都不再出现极端尖峰。
 
 <div class="visual-card">
   <div class="visual-card-head">
-    <strong>直观图解：激活离群值如何破坏量化，以及 SmoothQuant 如何“搬运难度”</strong>
-    <span>左：激活有极高尖峰、权重平滑 → 右：等价缩放后两边都变得平缓易量化</span>
+    <strong>图解：激活离群值对量化的影响，以及 SmoothQuant 如何把极值分摊到权重</strong>
+    <span>左：激活存在极端通道、权重平滑 → 右：等价缩放后两边幅值都处于易量化区间</span>
   </div>
   <div class="visual-card-body">
-    <svg viewBox="0 0 860 186" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="离群值与 SmoothQuant 平滑迁移直觉示意图">
+    <svg viewBox="0 0 860 186" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="离群值与 SmoothQuant 等价缩放示意图">
       <style>
         .tl{font:600 12px "Inter","PingFang SC",sans-serif;fill:var(--text-1,#18181b)}
         .ts{font:500 11px "Inter","PingFang SC",sans-serif;fill:var(--text-3,#71717a)}
       </style>
       <!-- Left: Before SmoothQuant -->
       <rect x="10" y="10" width="380" height="166" rx="7" fill="var(--bg-soft,#f6f6f7)" stroke="var(--border,#e5e7eb)"/>
-      <text x="26" y="32" class="tl">变换前：激活存在极端尖峰通道（极难量化）</text>
+      <text x="26" y="32" class="tl">变换前：激活存在极端尖峰通道（拉大整行步长）</text>
       <!-- Activation bars -->
       <text x="26" y="72" class="ts">激活 X</text>
       <g transform="translate(80,58)">
@@ -367,25 +427,25 @@ W = [ 1   -2  |  4   -8 ]
       <text x="26" y="144" class="ts">权重 W</text>
       <g transform="translate(80,120)">
         <line x1="0" y1="36" x2="285" y2="36" stroke="var(--border-strong,#d1d5db)"/>
-        <rect x="10"  y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="38"  y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="66"  y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="94"  y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="122" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="150" y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="178" y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="206" y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="234" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="10"  y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="38"  y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="66"  y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="94"  y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="122" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="150" y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="178" y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="206" y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="234" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
       </g>
 
       <!-- Arrow -->
-      <text x="430" y="86" text-anchor="middle" class="ts">等价缩放</text>
+      <text x="430" y="84" text-anchor="middle" class="ts">按通道缩放</text>
       <text x="430" y="104" text-anchor="middle" font-size="18" fill="var(--accent,#0d9488)">→</text>
-      <text x="430" y="122" text-anchor="middle" class="ts">(X/s)(sW)</text>
+      <text x="430" y="122" text-anchor="middle" class="ts">(X/s)(Ws)ᵀ</text>
 
       <!-- Right: After SmoothQuant -->
       <rect x="470" y="10" width="380" height="166" rx="7" fill="var(--bg-soft,#f6f6f7)" stroke="var(--border,#e5e7eb)"/>
-      <text x="486" y="32" class="tl">平滑后：激活尖峰削低、权重略抬高（两边皆好量化）</text>
+      <text x="486" y="32" class="tl">平滑后：激活尖峰压低、对应权重抬高（两边均衡）</text>
       <text x="486" y="72" class="ts">激活 X/s</text>
       <g transform="translate(546,58)">
         <line x1="0" y1="42" x2="285" y2="42" stroke="var(--border-strong,#d1d5db)"/>
@@ -399,68 +459,76 @@ W = [ 1   -2  |  4   -8 ]
         <rect x="206" y="32" width="16" height="10" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
         <rect x="234" y="30" width="16" height="12" rx="2" fill="var(--int8-bg,#ccfbf1)" stroke="var(--accent,#0d9488)"/>
       </g>
-      <text x="486" y="144" class="ts">权重 sW</text>
+      <text x="486" y="144" class="ts">权重 W·s</text>
       <g transform="translate(546,120)">
         <line x1="0" y1="36" x2="285" y2="36" stroke="var(--border-strong,#d1d5db)"/>
-        <rect x="10"  y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="38"  y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="66"  y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="94"  y="12" width="16" height="24" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="122" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="150" y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="178" y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="206" y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
-        <rect x="234" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="#d97706"/>
+        <rect x="10"  y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="38"  y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="66"  y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="94"  y="12" width="16" height="24" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="122" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="150" y="25" width="16" height="11" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="178" y="22" width="16" height="14" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="206" y="24" width="16" height="12" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
+        <rect x="234" y="23" width="16" height="13" rx="2" fill="var(--int4-bg,#fef3c7)" stroke="var(--warn-bd,#d97706)"/>
       </g>
     </svg>
   </div>
 </div>
 
+保持与 1.4 一致的形状约定（`X[T, K]`、`W[N, K]`，输出 `Y = X Wᵀ`），三类等价变换分别如下：
+
 <div class="formula-card">
   <div class="formula-body">
-    $$\text{SmoothQuant / AWQ：}\quad Y = X W = \bigl(X \cdot \mathrm{diag}(s)^{-1}\bigr)\bigl(\mathrm{diag}(s) \cdot W\bigr), \quad s_j = \frac{\max(|X_j|)^\alpha}{\max(|W_j|)^{1-\alpha}}$$
-    $$\text{QuaRot（正交旋转）：}\quad Y = X W = (X H)(H^{\top} W), \quad H^{\top} H = I$$
+    $$\text{通道等价缩放（SmoothQuant / AWQ）：}\quad Y = X W^{\top} = \bigl(X \cdot \mathrm{diag}(s)^{-1}\bigr)\bigl(W \cdot \mathrm{diag}(s)\bigr)^{\top}$$
+    $$\text{SmoothQuant 迁移系数：}\quad s_j = \frac{\max(|X_j|)^\alpha}{\max(|W_{:,j}|)^{1-\alpha}} \qquad\qquad \text{QuaRot 正交旋转：}\quad Y = (X H)(W H)^{\top},\;\; H^{\top} H = I$$
   </div>
   <div class="formula-foot">
-    <span>这两种都是<strong>数学上完全等价</strong>的变换（乘积 \(XW\) 不变），但能把极难量化的离群尖峰提前消解掉，并直接吸收到离线权重里，推理时几乎零额外计算。</span>
+    <span><strong>区分 SmoothQuant 与 AWQ：</strong>二者都采用上面的通道等价缩放形式，但确定 \(s_j\) 的方式不同——SmoothQuant 按两侧最大绝对值比值平衡激活与权重；AWQ / Flex AWQ-SSZ 侧重按激活幅值统计或网格搜索输出重建误差来放大显著通道权重。</span>
+    <span><strong>离线吸收边界：</strong>当变换作用在可折叠子图上（如本仓 <code>preprocess/</code> 的 <code>Norm → Linear</code>、<code>Up → Down</code> 及折叠 RMSNorm 后的残差流旋转），可将变换直接合并到离线浮点权重中，推理零额外计算；而完整 QuaRot 论文中的部分层内变换仍需在线 Hadamard 算子支持。</span>
   </div>
 </div>
 
-主流 PTQ 算法各有侧重，它们导出的是相同位宽，区别在于“如何更聪明地挑量化值”：
+主流 PTQ 算法最终导出的权重位宽相同，区别在于**如何确定步长、裁剪范围、权重缩放或误差补偿策略**：
 
-| 算法 | 一句话直觉 | 是否需校准集 | 仓库入口与适用时机 |
+| 算法 | 核心机制 | 是否需校准集 | 仓库入口与适用时机 |
 | --- | --- | --- | --- |
-| **RTN / MSE 裁剪** | 确定步长后直接就近取整（或搜最优裁剪比例压低均方误差）。 | 否 | `model_free_ptq`、`slimquant_ptq` 与多数 `examples/` 脚本。**首选基线**，最快且省显存。 |
-| **GPTQ** | 量化完矩阵第 1 列后，利用校准集算出的二阶曲率（<code>H<sup>−1</sup></code>）把误差立刻补偿给后面还没量化的列。 | 是 | `llmc_oneshot.py --alg gptq`、`utils/MoE-Quant/`。当 RTN 掉点超标时优先升级。[论文](https://arxiv.org/abs/2210.17323) |
-| **AWQ / Flex AWQ-SSZ** | 用激活统计挑出最重要的 1% 显著通道，按比例放大其权重再量化以保护关键信息。 | 是（或代理统计） | `llmc_oneshot.py --alg awq`、`preprocess/` 中的 `flex_awq_ssz`。[论文](https://arxiv.org/abs/2306.00978) |
-| **SmoothQuant / Flex Smooth** | 按迁移系数 `α` 把“激活尖峰”缩小、对应权重放大，把激活量化难度平滑地分摊给权重。 | 是（或采集 `acts.pt`） | `preprocess/` 中的 `flex_smooth_quant`、MiniMax DSpark、Kimi-K3 混合版。[论文](https://arxiv.org/abs/2211.10438) |
-| **QuaRot** | 乘以正交 Hadamard 旋转矩阵 `H`，像摇匀水杯一样把集中在单个通道里的离群能量摊平到所有通道。 | 否 | `main.py --alg preprocess --transforms quarot,...`（输出仍为浮点目录）。[论文](https://arxiv.org/abs/2404.00456) |
+| **RTN / MSE 裁剪** | 确定步长后直接就近取整，或搜索最优裁剪比例并精修步长以压低平方误差。 | 否 | `model_free_ptq`、`slimquant_ptq` 与多数 `examples/` 脚本。**首选基线**，最快且省显存。 |
+| **GPTQ** | 按列分组依次量化权重，并利用校准集统计的二阶曲率（<code>H<sup>−1</sup></code>）把已量化列的误差实时补偿到后续未量化列上。 | 是 | `llmc_oneshot.py --alg gptq`、`utils/MoE-Quant/`。当 RTN 精度不达标时优先升级。[论文](https://arxiv.org/abs/2210.17323) |
+| **AWQ / Flex AWQ-SSZ** | 根据激活统计挑出影响输出最显著的通道，按搜索得到的系数放大对应权重再量化，反向缩放折叠进前驱层以降低关键通道的相对舍入误差。 | 是（或代理统计） | `llmc_oneshot.py --alg awq`、`preprocess/` 中的 `flex_awq_ssz`。[论文](https://arxiv.org/abs/2306.00978) |
+| **SmoothQuant / Flex Smooth** | 按迁移系数 `α` 缩小高幅值激活通道、同步放大对应权重输入列，把激活尖峰分摊给权重。 | 是（或采集 `acts.pt`） | `preprocess/` 中的 `flex_smooth_quant`、MiniMax DSpark、Kimi-K3 混合版。[论文](https://arxiv.org/abs/2211.10438) |
+| **QuaRot** | 通过正交 Hadamard 矩阵 `H` 对激活和权重同步旋转，把集中在个别通道的极端幅值分散到全部维度，压低单通道极值。 | 否 | `main.py --alg preprocess --transforms quarot,...`（输出仍为浮点目录）。[论文](https://arxiv.org/abs/2404.00456) |
 
-#### 为什么现实工程几乎全是“混合精度”而不是一刀切？
+#### 为什么真实部署几乎都采用“混合精度”？
 
-如果把一个模型拆开看，各层对误差的敏感度天差地别：
-- **MoE 路由专家（占比 90%+）**：体量最大、每次前向只激活少数几个，最耐压，是 **INT4** 的首选目标；
-- **共享专家、Dense MLP 与大部分 Attention 投影**：占比不到 10%，压成 **INT8 / FP8** 既有加速又很稳健；
-- **敏感关键小权重（占比不足 1%～3%）**：如 **MoE 路由器（Router）**（算错选错专家整层跑偏）、**词嵌入 Embedding / 输出头 LM Head**（文字进出口）、**各类归一化 Norm**、以及特定注意力投影（如 `kv_b_proj`），保留 **BF16** 几乎不费显存却能牢牢守住模型智商。
+把一个大 MoE 模型的参数拆开看，不同模块的**体积占比**和**误差放大机制**差异极大，把所有层一刀切压到同一位宽既不划算也不安全：
 
-理解了这一整套原理后，下面正式进入海光 `one-click-quant` 工具链，看看这些原理在真实大模型的源码里是如何一步步落地的。
+- **MoE 路由专家（参数占比 90%+）**：占了绝大部分显存和 Decode 访存，且每个 token 仅经 Top-K 路由激活其中一小部分专家，压成 **INT4** 收益最大、误差相对可控，是低比特压缩的首选对象。
+- **共享专家、Dense MLP 与大部分 Attention 投影（参数占比不足 10%）**：每个 token 都会经过这些层，误差会在每一层直接累积；同时它们体积远小于路由专家，保留为 **INT8 / FP8** 既能吃低比特计算加速，又能把误差压在很低水平。
+- **高敏感小参数模块（参数占比不足 1%–3%）**：例如 **MoE 路由器（Router）**（其输出 logits 决定离散的 Top-K 专家选择，微小数值扰动就可能选错专家）、**词嵌入 Embedding / 输出头 LM Head**（直接决定输入表示与词表 logits 输出分布）、**各类归一化 Norm** 以及部分敏感注意力投影（如 `kv_b_proj` 或存在特定融合/BMM 约束的层）。它们保留 **BF16** 几乎不增加显存，却能避免整网精度大幅退化。
 
 ---
 
-### 1.6 新模型的量化决策流程
+### 1.6 拿到一个 checkpoint 怎么落地：源格式判断与跨格式重编码
 
-拿到模型后，先确认手里是哪一份 checkpoint，再选工具。相同模型可能同时发布 BF16、分块 FP8 和多种低比特权重。
+把前面 5 节串到真实工作流里，拿到一个新模型时第一步不是直接挑算法，而是先看清手里是哪一种源 checkpoint——同一个开源模型经常同时发布 BF16、分块 FP8、MXFP4 或 NVFP4 等多种版本：
 
-| 源 checkpoint | 目标 | 处理方式 |
+| 手里的源 checkpoint | 部署目标 | 对应处理方式 |
 | --- | --- | --- |
-| BF16 / FP16 浮点权重 | INT8、INT4 或 FP8 | 读出浮点权重，根据目标布局统计 scale、量化并导出。 |
-| 已量化，且编码、scale、打包和目标引擎约定完全一致 | 部署现有产物 | 直接加载并验证。仅有容器布局差异时，若码值和 scale 语义都能保持，可只重排或重新打包。 |
-| 已量化，源与目标的数值格式或 scale 粒度不同 | 例如 block FP8 → channel INT8，或 NVFP4 → INT4 | 用源码值和源 scale 恢复近似浮点值，再按目标规则重新计算 scale、生成码值和打包。 |
-| 有高精度原始权重，也有已经量化的版本 | 生成另一种低比特产物 | 优先用可取得的高精度权重建立对照，避免把源量化误差带进目标产物。 |
+| BF16 / FP16 浮点权重 | INT8、INT4 或 FP8 | 直接读取浮点权重，按目标粒度算 scale、量化并打包导出。 |
+| 已量化，且编码、scale、打包与目标引擎完全一致 | 直接部署现有产物 | 直接加载验证；若仅有容器布局差异且码值与 scale 语义不变，可只做重排或重打包。 |
+| 已量化，但数值格式或 scale 粒度与目标不同 | 例如 `block FP8 → channel INT8` 或 `NVFP4 → INT4` | 先按源码值和源 scale 还原近似浮点值，再按目标规则重算 scale、重新量化并打包。 |
+| 同时有高精度浮点版与已量化版 | 生成另一种低比特产物 | 优先用高精度浮点版作为输入并建立对照，避免把源格式的量化误差叠加带进目标产物。 |
 
-这条路径可以按一层来验证。以 **block FP8 → channel INT8** 为例，假设同一输出行的前两个 FP8 码值是 `[1, -2]`，所在源块 scale 是 0.5，后两个码值是 `[1, -2]`，另一个块的 scale 是 2。按源规则相乘，整行恢复为 `[0.5, -1, 2, -4]`。目标采用对称 INT8，整行重新求得 `s = 4/127` 和 `q = [16, -32, 64, -127]`。写盘的是新码值、新 scale 和目标格式配置。中间浮点值可按分片或模块临时计算，也可以先导出浮点 checkpoint 再进入量化；两条路径都应核对中间精度和舍入规则。
+#### 手算一遍跨格式重编码：`block FP8 → channel INT8`
 
-验收时先核对 `config.json`、权重索引和实际张量的 dtype、shape 与 scale 字段，再用单层样本核对解包和反量化。整模型部署后，分别测任务质量、目标算子命中和实际服务性能。使用框架、脚本或 Agent 执行时，都应明确记录**源格式、目标格式、选层范围、scale 规则和验证指标**。第 4 章展开具体的接入与验收步骤。[新模型的量化接入](#new-model) · [one-click-quant 分块转逐通道模板](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/w8a8_block_cast_channel.py)
+假设某层源权重是二维分块 FP8，同一输出行的 4 个元素跨了两个源块：前两个 FP8 码值是 `[1, -2]`（所在源块 scale 为 `0.5`），后两个 FP8 码值是 `[1, -2]`（所在源块 scale 为 `2`）。把它转成逐输出通道对称 INT8，只需三步：
+
+1. **按源格式还原浮点**：前两个值乘 `0.5` 得 `[0.5, -1]`，后两个值乘 `2` 得 `[2, -4]`，整行恢复为 `[0.5, -1, 2, -4]`。（源格式在这一步之前已经丢失的精度无法找回。）
+2. **按目标粒度重算 scale 与码值**：整行最大绝对值是 `4`，逐通道对称 INT8 步长为 `s = 4 / 127`，取整得新码值 `q = [16, -32, 64, -127]`。
+3. **写盘并更新元数据**：写出新的 INT8 权重、新 `weight_scale` 与目标 `config.json` 配置（中间浮点值可以按分片临时计算，也可以先落盘成浮点目录再走下游量化）。
+
+掌握了从数值编码、打包契约、scale 粒度、等价变换到跨格式重编码这整套底层逻辑后，接下来第 2 章拆解海光 `one-click-quant` 的代码结构与命令路由，第 3 章对照七大模型族的真实选层与融合约束，第 4 章则给出新模型接入与五阶段上线验收的实操步骤。[跳至第 4 章：新模型的量化接入](#new-model) · [one-click-quant 分块转逐通道模板](https://github.com/HYGON-AI/one-click-quant/blob/9171d1f7171d5394e4be6154c1f42206d1eaac49/templates/w8a8_block_cast_channel.py)
 
 ---
 

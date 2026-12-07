@@ -781,6 +781,7 @@ td code { font-size: 12px; }
 
 /* ---------- Footer & Back-to-Top ---------- */
 .section-anchor { display: block; height: 0; }
+p:has(> .section-anchor:only-child) { margin: 0; height: 0; }
 .source-link {
   display: flex;
   flex-wrap: wrap;

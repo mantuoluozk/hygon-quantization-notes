@@ -202,6 +202,23 @@
   const linkById = new Map();
   const groupById = new Map();
 
+  function resolveHeadingId(h) {
+    const prev = h.previousElementSibling;
+    const anchor = prev && (prev.classList.contains('section-anchor') ? prev : prev.querySelector('.section-anchor'));
+    return (anchor && anchor.id) || h.id || '';
+  }
+
+  function extractIndexText(root) {
+    if (!root) return '';
+    if (root.nodeType === Node.TEXT_NODE) return root.nodeValue || '';
+    if (root.nodeType !== Node.ELEMENT_NODE) return '';
+    const tag = root.tagName.toUpperCase();
+    if (tag === 'STYLE' || tag === 'SCRIPT') return '';
+    let out = '';
+    for (const child of root.childNodes) out += ' ' + extractIndexText(child);
+    return out;
+  }
+
   if (article && tocNav) {
     const headings = [...article.querySelectorAll('h2, h3')];
     const usedIds = new Set();
@@ -212,8 +229,7 @@
     let currentSub = null;
 
     headings.forEach((h, idx) => {
-      const prev = h.previousElementSibling;
-      let id = h.id || (prev && prev.classList.contains('section-anchor') ? prev.id : '');
+      let id = resolveHeadingId(h);
       if (!id) {
         let base = 'sec-' + (idx + 1);
         id = base;
@@ -334,14 +350,13 @@
   const searchIndex = [];
   if (article) {
     [...article.querySelectorAll('h2, h3, h4')].forEach((h, i) => {
-      const prev = h.previousElementSibling;
-      let id = h.id || (prev && prev.classList.contains('section-anchor') ? prev.id : '');
+      let id = resolveHeadingId(h);
       if (!id) { id = 'heading-' + i; h.id = id; }
       let text = '';
       let cur = h.nextElementSibling;
       let guard = 0;
       while (cur && !/^H[234]$/.test(cur.tagName) && guard < 10) {
-        text += ' ' + (cur.textContent || '');
+        text += ' ' + extractIndexText(cur);
         cur = cur.nextElementSibling;
         guard++;
       }
