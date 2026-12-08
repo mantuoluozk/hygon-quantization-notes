@@ -100,9 +100,9 @@ title: 海光 one-click-quant 技术笔记
 大模型推理分为两个截然不同的阶段，量化对它们的帮助各不相同：
 
 1. **Prefill 阶段（读入整段提示词，决定首字延迟 TTFT）**：一次并行处理成百上千个输入 token，属于**计算密集型（Compute-Bound）**。此时只有把权重和激活都量化到低比特（如 `W8A8`、`W4A8`）并命中硬件低比特矩阵乘单元，才能显著加速。
-2. **Decode 阶段（逐字往外吐答案，决定每字延迟 TPOT）**：每吐出 1 个新字，计算量很小，但显卡必须把整批激活的权重从显存（HBM）搬运到计算核心里读一遍，属于**显存带宽受限（Memory-Bandwidth Bound）**。把权重从 16-bit 压到 4-bit，需要搬运的数据量直降近 4 倍，同时腾出巨量显存给 KV Cache 支持更长上下文与更高并发。
+2. **Decode 阶段（逐字往外吐答案，决定每字延迟 TPOT）**：每吐出 1 个新字，计算量很小，低并发下显卡必须把整批激活的权重从显存（HBM）搬运到计算核心里读一遍，属于**显存带宽受限（Memory-Bandwidth Bound）**。把权重从 16-bit 压到 4-bit，需要搬运的数据量直降近 4 倍，同时腾出巨量显存给 KV Cache 支持更长上下文与更高并发。
 
-下面按“每参数字节数（十进制 GB，仅计权重码值与约 2%～3% 常见 scale/保留层估算）”算一笔直观的纯权重显存账：
+下面按“每参数字节数（十进制 GB，按经验口径含约 5%～9% 的 BF16 保留层与 scale 开销）”算一笔直观的纯权重显存账：
 
 | 模型规模参考 | BF16 (16-bit) 纯权重 | W8A8 (8-bit) 纯权重 | 混合 W4A8（94% 专家 4-bit + 其余 8-bit） | 相对 BF16 体积 |
 | --- | --- | --- | --- | --- |
@@ -214,7 +214,7 @@ title: 海光 one-click-quant 技术笔记
   </div>
 </div>
 
-**手算一个小例子看效果**：假设一行权重 `w = [0.9, -1.8, 3.2]`，当前候选步长 `s = 1.0`，取整得整数码 `q = [1, -2, 3]`，还原值 `[1.0, -2.0, 3.0]`，平方误差和 = `(1.0 - 0.9)² + (-2.0 + 1.8)² + (3.0 - 3.2)² = 0.09`。现在固定 `q = [1, -2, 3]` 代入闭式公式精修步长：
+**手算一个小例子看效果**：为方便口算，假设一行权重 `w = [0.9, -1.8, 3.2]`，当前候选步长 `s = 1.0`，取整得整数码 `q = [1, -2, 3]`，还原值 `[1.0, -2.0, 3.0]`，平方误差和 = `(1.0 - 0.9)² + (-2.0 + 1.8)² + (3.0 - 3.2)² = 0.09`。现在固定 `q = [1, -2, 3]` 代入闭式公式精修步长：
 - 分子 `∑ w_i q_i = 0.9×1 + (-1.8)×(-2) + 3.2×3 = 14.1`
 - 分母 `∑ q_i² = 1² + (-2)² + 3² = 14`
 - 算得新步长 `s* = 14.1 / 14 ≈ 1.00714`，重建值变为 `[1.00714, -2.01429, 3.02143]`，平方误差和降到约 **`0.08929`**。
@@ -379,6 +379,93 @@ W = [ 1   -2  |  4   -8 ]
 
 理解了切法后，把它们放回**“源模型 → 离线量化/转换 → 在线推理”**整条链路里，就能一眼看清各自发生在哪一部分：
 
+<div class="visual-card">
+  <div class="visual-card-head">
+    <strong>全链路图解：Per-block、Per-channel 与 Per-token 分别发生在哪一步</strong>
+    <span>源 FP8 二维分块 → 离线重算逐通道 INT8/INT4 → 推理现场逐 token 激活 + 后处理统一缩放</span>
+  </div>
+  <div class="visual-card-body">
+    <svg viewBox="0 0 860 220" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Per-block、Per-channel 与 Per-token 全链路位置流程图">
+      <defs>
+        <marker id="arw4" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717a"/>
+        </marker>
+      </defs>
+      <style>
+        .f-h{font:600 12px "Inter","PingFang SC",sans-serif;fill:var(--text-1,#18181b)}
+        .f-s{font:500 11px "Inter","PingFang SC",sans-serif;fill:var(--text-3,#71717a)}
+        .f-m{font:600 10.5px "JetBrains Mono",Consolas,monospace}
+        .f-card{fill:var(--bg-soft,#f6f6f7);stroke:var(--border,#e5e7eb);stroke-width:1.2;rx:7}
+        .f-edge{stroke:#9ca3af;stroke-width:1.3;fill:none;marker-end:url(#arw4)}
+      </style>
+
+      <!-- Stage 1: Per-block Source -->
+      <rect x="10" y="14" width="246" height="164" class="f-card"/>
+      <text x="133" y="36" text-anchor="middle" class="f-h">① 官方源权重（Per-block）</text>
+      <text x="133" y="53" text-anchor="middle" class="f-s">原厂导出 FP8 checkpoint</text>
+      <g transform="translate(26,64)">
+        <rect x="0"   y="0"  width="104" height="28" rx="4" fill="var(--fp8-bg,#dbeafe)" stroke="var(--border,#e5e7eb)"/>
+        <text x="52"  y="18" text-anchor="middle" class="f-m" fill="var(--fp8-fg,#1d4ed8)">块00 · s₀₀</text>
+        <rect x="110" y="0"  width="104" height="28" rx="4" fill="var(--fp8-bg,#dbeafe)" stroke="var(--border,#e5e7eb)"/>
+        <text x="162" y="18" text-anchor="middle" class="f-m" fill="var(--fp8-fg,#1d4ed8)">块01 · s₀₁</text>
+        <rect x="0"   y="34" width="104" height="28" rx="4" fill="var(--fp8-bg,#dbeafe)" stroke="var(--border,#e5e7eb)"/>
+        <text x="52"  y="52" text-anchor="middle" class="f-m" fill="var(--fp8-fg,#1d4ed8)">块10 · s₁₀</text>
+        <rect x="110" y="34" width="104" height="28" rx="4" fill="var(--fp8-bg,#dbeafe)" stroke="var(--border,#e5e7eb)"/>
+        <text x="162" y="52" text-anchor="middle" class="f-m" fill="var(--fp8-fg,#1d4ed8)">块11 · s₁₁</text>
+      </g>
+      <text x="133" y="148" text-anchor="middle" class="f-s">二维 128×128 或 32×32 切块</text>
+      <text x="133" y="165" text-anchor="middle" class="f-s">落盘 FP8 + weight_scale_inv</text>
+
+      <!-- Arrow 1 -> 2 -->
+      <text x="281" y="84" text-anchor="middle" class="f-s">离线转换</text>
+      <path d="M258 96 H302" class="f-edge"/>
+
+      <!-- Stage 2: Per-channel Offline -->
+      <rect x="306" y="14" width="248" height="164" class="f-card"/>
+      <text x="430" y="36" text-anchor="middle" class="f-h">② 离线量化（Per-channel）</text>
+      <text x="430" y="53" text-anchor="middle" class="f-s">one-click-quant 转换脚本</text>
+      <g transform="translate(328,64)">
+        <rect x="0"   y="0"  width="146" height="18" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/>
+        <text x="73"  y="13" text-anchor="middle" class="f-m" fill="var(--int4-fg,#92400e)">输出通道 0（整行 K）</text>
+        <rect x="152" y="0"  width="52"  height="18" rx="4" fill="var(--bg,#fff)" stroke="var(--border-strong,#d1d5db)"/>
+        <text x="178" y="13" text-anchor="middle" class="f-m" fill="var(--text-1,#18181b)">s_w0</text>
+
+        <rect x="0"   y="22" width="146" height="18" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/>
+        <text x="73"  y="35" text-anchor="middle" class="f-m" fill="var(--int4-fg,#92400e)">输出通道 1（整行 K）</text>
+        <rect x="152" y="22" width="52"  height="18" rx="4" fill="var(--bg,#fff)" stroke="var(--border-strong,#d1d5db)"/>
+        <text x="178" y="35" text-anchor="middle" class="f-m" fill="var(--text-1,#18181b)">s_w1</text>
+
+        <rect x="0"   y="44" width="146" height="18" rx="4" fill="var(--int4-bg,#fef3c7)" stroke="var(--border,#e5e7eb)"/>
+        <text x="73"  y="57" text-anchor="middle" class="f-m" fill="var(--int4-fg,#92400e)">输出通道 2（整行 K）</text>
+        <rect x="152" y="44" width="52"  height="18" rx="4" fill="var(--bg,#fff)" stroke="var(--border-strong,#d1d5db)"/>
+        <text x="178" y="57" text-anchor="middle" class="f-m" fill="var(--text-1,#18181b)">s_w2</text>
+      </g>
+      <text x="430" y="148" text-anchor="middle" class="f-s">逐块还原浮点 → 逐行重算 [N, 1]</text>
+      <text x="430" y="165" text-anchor="middle" class="f-s">落盘 INT4 / INT8 + weight_scale</text>
+
+      <!-- Arrow 2 -> 3 -->
+      <text x="579" y="84" text-anchor="middle" class="f-s">引擎加载</text>
+      <path d="M556 96 H600" class="f-edge"/>
+
+      <!-- Stage 3: Per-token Online GEMM -->
+      <rect x="604" y="14" width="246" height="164" class="f-card"/>
+      <text x="727" y="36" text-anchor="middle" class="f-h">③ 在线推理（Per-token + GEMM）</text>
+      <text x="727" y="53" text-anchor="middle" class="f-s">SGLang / vLLM 实时执行</text>
+      <rect x="620" y="64" width="214" height="28" rx="5" fill="var(--int8-bg,#ccfbf1)" stroke="var(--border,#e5e7eb)"/>
+      <text x="727" y="82" text-anchor="middle" class="f-m" fill="var(--int8-fg,#0f766e)">激活现场求 Per-token scale (s_x)</text>
+      <path d="M727 92 V104" class="f-edge"/>
+      <rect x="620" y="106" width="214" height="30" rx="5" fill="var(--bg,#fff)" stroke="var(--border-strong,#d1d5db)"/>
+      <text x="727" y="125" text-anchor="middle" class="f-m" fill="var(--text-1,#18181b)">纯整数累加 → 后处理 × s_x·s_w</text>
+      <text x="727" y="156" text-anchor="middle" class="f-s">scale 不随累加维 K 变化</text>
+      <text x="727" y="171" text-anchor="middle" class="f-s">直接命中 DCU 高速融合算子</text>
+
+      <!-- Bottom takeaway -->
+      <line x1="10" y1="191" x2="850" y2="191" stroke="var(--border,#e5e7eb)"/>
+      <text x="10" y="209" class="f-s">分工速记：Per-block 多见于官方源 FP8 · Per-channel 是离线转换落盘主力 · Per-token 在在线推理时按 token 动态计算</text>
+    </svg>
+  </div>
+</div>
+
 1. **环节一：官方源权重发布阶段（常见 `Per-block`）**  
    DeepSeek-V3/V4.1、GLM-5.3-Flash 等模型在原厂导出 FP8 checkpoint 时，会按二维 `128×128` 或 `32×32` 切块做 **`Per-block`** 量化，写盘成 FP8 权重和二维 `weight_scale_inv`。这样切块能把局部大值隔离开，原厂静态精度很高。
 2. **环节二：离线量化 / 转换阶段（`one-click-quant` 脚本执行，生成 `Per-channel`）**  
@@ -510,7 +597,8 @@ W = [ 1   -2  |  4   -8 ]
 <div class="formula-card">
   <div class="formula-body">
     $$\text{通道等价缩放（SmoothQuant / AWQ）：}\quad Y = X W^{\top} = \bigl(X \cdot \mathrm{diag}(s)^{-1}\bigr)\bigl(W \cdot \mathrm{diag}(s)\bigr)^{\top}$$
-    $$\text{SmoothQuant 迁移系数：}\quad s_j = \frac{\max(|X_j|)^\alpha}{\max(|W_{:,j}|)^{1-\alpha}} \qquad\qquad \text{QuaRot 正交旋转：}\quad Y = (X H)(W H)^{\top},\;\; H^{\top} H = I$$
+    $$\text{SmoothQuant 迁移系数：}\quad s_j = \frac{\max(|X_j|)^\alpha}{\max(|W_{:,j}|)^{1-\alpha}}$$
+    $$\text{QuaRot 正交旋转：}\quad Y = X W^{\top} = (X H)(W H)^{\top}, \quad H^{\top} H = I$$
   </div>
   <div class="formula-foot">
     <span><strong>区分 SmoothQuant 与 AWQ：</strong>二者都采用相同的通道等价缩放，但 SmoothQuant 按两侧极值比值算 \(s_j\) 均衡激活与权重；AWQ / Flex AWQ-SSZ 则按激活幅值统计或网格搜索输出误差来定 \(s_j\)，重点保护显著权重通道。</span>
@@ -523,7 +611,7 @@ W = [ 1   -2  |  4   -8 ]
 | 算法 | 核心直觉 | 是否需校准集 | 仓库入口与适用时机 |
 | --- | --- | --- | --- |
 | **RTN / MSE 裁剪** | 确定步长后直接就近取整（或搜最优裁剪比例压低均方误差）。 | 否 | `model_free_ptq`、`slimquant_ptq` 与多数 `examples/` 脚本。**首选基线**，最快且省显存。 |
-| **GPTQ** | 量化完矩阵第 1 列后，利用校准集算出的二阶曲率（<code>H<sup>−1</sup></code>）把误差立刻补偿给后面还没量化的列。 | 是 | `llmc_oneshot.py --alg gptq`、`utils/MoE-Quant/`。当 RTN 掉点超标时优先升级。[论文](https://arxiv.org/abs/2210.17323) |
+| **GPTQ** | 逐列量化权重，每量化完一列后，利用校准集算出的二阶曲率（<code>H<sup>−1</sup></code>）把该列误差实时补偿给后面还没量化的列。 | 是 | `llmc_oneshot.py --alg gptq`、`utils/MoE-Quant/`。当 RTN 掉点超标时优先升级。[论文](https://arxiv.org/abs/2210.17323) |
 | **AWQ / Flex AWQ-SSZ** | 用激活统计挑出影响输出最显著的通道，按搜索得到的系数放大其权重再量化，把反向缩放折叠进前驱层以保护关键通道。 | 是（或代理统计） | `llmc_oneshot.py --alg awq`、`preprocess/` 中的 `flex_awq_ssz`。[论文](https://arxiv.org/abs/2306.00978) |
 | **SmoothQuant / Flex Smooth** | 按迁移系数 `α` 把高幅值激活通道缩小、对应权重放大，把激活离群峰平摊给权重。 | 是（或采集 `acts.pt`） | `preprocess/` 中的 `flex_smooth_quant`、MiniMax DSpark、Kimi-K3 混合版。[论文](https://arxiv.org/abs/2211.10438) |
 | **QuaRot** | 乘以正交 Hadamard 旋转矩阵 `H`，把集中在单个通道里的极端幅值均匀分散到全部通道，压低单通道极值。 | 否 | `main.py --alg preprocess --transforms quarot,...`（输出仍为浮点目录）。[论文](https://arxiv.org/abs/2404.00456) |
