@@ -624,7 +624,131 @@ W = [ 1   -2  |  4   -8 ]
 - **共享专家、Dense MLP 与大部分 Attention 投影（占比不足 10%）**：每个 token 都会经过，压成 **INT8 / FP8** 既有计算加速又能稳住精度；
 - **高敏感关键小权重（占比不足 1%～3%）**：如 **MoE 路由器（Router）**（算错 logits 选错专家整层跑偏）、**词嵌入 Embedding / 输出头 LM Head**（直接决定词表输入输出映射）、**各类归一化 Norm**、以及特定注意力投影（如 `kv_b_proj`），保留 **BF16** 几乎不费显存却能有效避免整网精度大幅退化。
 
-理解了这一整套原理后，下面正式进入海光 `one-click-quant` 工具链，看看这些原理在真实大模型的源码里是如何一步步落地的。
+---
+
+### 1.6 总结：拿到一个模型怎么走完全流程？一般选哪种量化方式？
+
+把前面 5 节的“零件”拼成一套可直接上手的行动路线：拿到一个新模型目录后，不要急着套算法，按**“先查源权重 → 分情况直转或先反量化 → 定量化方案与算法 → 打包验收”**四步推进。
+
+<div class="visual-card">
+  <div class="visual-card-head">
+    <strong>总体决策流程图：拿到模型目录后，从源格式判断到量化落盘</strong>
+    <span>先判断源权重是否已量化及是否兼容，再决定直转、先反量化重算，还是直接部署</span>
+  </div>
+  <div class="visual-card-body">
+    <svg viewBox="0 0 860 278" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="拿到模型后的总体量化决策流程图">
+      <defs>
+        <marker id="arw5" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#71717a"/>
+        </marker>
+      </defs>
+      <style>
+        .d-h{font:600 12px "Inter","PingFang SC",sans-serif;fill:var(--text-1,#18181b)}
+        .d-s{font:500 11px "Inter","PingFang SC",sans-serif;fill:var(--text-3,#71717a)}
+        .d-m{font:600 11px "JetBrains Mono",Consolas,monospace}
+        .d-box{fill:var(--bg,#fff);stroke:var(--border-strong,#d1d5db);stroke-width:1.2;rx:7}
+        .d-soft{fill:var(--bg-soft,#f6f6f7);stroke:var(--border,#e5e7eb);stroke-width:1.2;rx:7}
+        .d-a{fill:var(--int8-bg,#ccfbf1);stroke:var(--border,#e5e7eb);stroke-width:1.2;rx:7}
+        .d-b{fill:var(--fp8-bg,#dbeafe);stroke:var(--border,#e5e7eb);stroke-width:1.2;rx:7}
+        .d-w{fill:var(--int4-bg,#fef3c7);stroke:var(--border,#e5e7eb);stroke-width:1.2;rx:7}
+        .d-line{stroke:#9ca3af;stroke-width:1.3;fill:none}
+        .d-edge{stroke:#9ca3af;stroke-width:1.3;fill:none;marker-end:url(#arw5)}
+      </style>
+
+      <!-- Col 1: Start -->
+      <rect x="10" y="94" width="142" height="68" class="d-box"/>
+      <text x="81" y="118" text-anchor="middle" class="d-h">拿到模型目录</text>
+      <text x="81" y="136" text-anchor="middle" class="d-s">查 config.json 与</text>
+      <text x="81" y="151" text-anchor="middle" class="d-s">safetensors dtype</text>
+
+      <!-- Split spine -->
+      <path d="M152 128 H172" class="d-line"/>
+      <path d="M172 46 V210" class="d-line"/>
+      <path d="M172 46 H190" class="d-edge"/>
+      <path d="M172 128 H190" class="d-edge"/>
+      <path d="M172 210 H190" class="d-edge"/>
+
+      <!-- Col 2: Three source cases -->
+      <rect x="194" y="14" width="238" height="64" class="d-a"/>
+      <text x="313" y="36" text-anchor="middle" class="d-m" fill="var(--int8-fg,#0f766e)">① 未量化（BF16 / FP16）</text>
+      <text x="313" y="53" text-anchor="middle" class="d-s">原始高精度浮点，无叠加误差</text>
+      <text x="313" y="68" text-anchor="middle" class="d-s">直接进入目标量化</text>
+
+      <rect x="194" y="96" width="238" height="64" class="d-b"/>
+      <text x="313" y="118" text-anchor="middle" class="d-m" fill="var(--fp8-fg,#1d4ed8)">② 已量化，但格式 / 粒度不匹配</text>
+      <text x="313" y="135" text-anchor="middle" class="d-s">如 Block FP8 / MXFP4 / NVFP4</text>
+      <text x="313" y="150" text-anchor="middle" class="d-s">先反量化还原浮点，再重量化</text>
+
+      <rect x="194" y="178" width="238" height="64" class="d-soft"/>
+      <text x="313" y="200" text-anchor="middle" class="d-h">③ 已量化，且与引擎完全兼容</text>
+      <text x="313" y="217" text-anchor="middle" class="d-s">格式 / scale / 打包契约全对齐</text>
+      <text x="313" y="232" text-anchor="middle" class="d-s">无需重算（仅容器不同可重打包）</text>
+
+      <!-- Merge cases 1 & 2 into Col 3 -->
+      <path d="M432 46 H452 V128 H432" class="d-line"/>
+      <path d="M452 87 H470" class="d-edge"/>
+
+      <!-- Col 3: Target quantize & pack -->
+      <rect x="474" y="20" width="188" height="134" class="d-w"/>
+      <text x="568" y="42" text-anchor="middle" class="d-m" fill="var(--int4-fg,#92400e)">目标量化与打包落盘</text>
+      <text x="568" y="64" text-anchor="middle" class="d-s">1. 选位宽与混合精度分层</text>
+      <text x="568" y="81" text-anchor="middle" class="d-s">大 MoE→W4A8 · 常规→W8A8</text>
+      <text x="568" y="102" text-anchor="middle" class="d-s">2. 先跑免校准 RTN / MSE</text>
+      <text x="568" y="119" text-anchor="middle" class="d-s">掉点再上预处理 / GPTQ</text>
+      <text x="568" y="140" text-anchor="middle" class="d-s">3. 按契约 A / B 打包写盘</text>
+
+      <!-- Arrows to Col 4 -->
+      <path d="M662 87 H690" class="d-edge"/>
+      <path d="M432 210 H690" class="d-edge"/>
+
+      <!-- Col 4: Deploy & verify -->
+      <rect x="694" y="46" width="156" height="184" class="d-box"/>
+      <text x="772" y="72" text-anchor="middle" class="d-h">引擎部署与验收</text>
+      <line x1="712" y1="84" x2="832" y2="84" stroke="var(--border-subtle,#eff0f3)"/>
+      <text x="772" y="106" text-anchor="middle" class="d-s">核对 config 与 dtype</text>
+      <text x="772" y="127" text-anchor="middle" class="d-s">确认命中低比特算子</text>
+      <text x="772" y="148" text-anchor="middle" class="d-s">评测质量（PPL/任务）</text>
+      <text x="772" y="169" text-anchor="middle" class="d-s">实测 TTFT / TPOT</text>
+      <text x="772" y="206" text-anchor="middle" class="d-m" fill="var(--accent,#0d9488)">实操见第 2–5 章 →</text>
+
+      <!-- Bottom takeaway -->
+      <line x1="10" y1="252" x2="850" y2="252" stroke="var(--border,#e5e7eb)"/>
+      <text x="10" y="269" class="d-s">核心原则：同时有官方 BF16 原版和已量化版时，优先从 BF16 起步；仅拿到低比特源权重时，先按源规则准确反量化再重算</text>
+    </svg>
+  </div>
+</div>
+
+#### 第一步：按源 checkpoint 状态分流（什么时候要“先反量化再量化”？）
+
+同一个开源模型经常同时放出 BF16、分块 FP8、MXFP4、NVFP4 等多份权重，先按实际文件状态选路径：
+
+| 源 checkpoint 状态 | 怎么处理 | 工程注意点 |
+| --- | --- | --- |
+| **未量化（BF16 / FP16 浮点）** | 直接按目标格式量化并打包导出。 | 最干净的起点，不会引入上一轮源量化的残留误差。 |
+| **已量化，且与目标引擎完全兼容** | 直接加载验证，不需要重新量化。 | 仅容器布局不同且码值/scale 语义不变时，可只做重排或重打包。 |
+| **已量化，但格式或粒度不匹配** | **先按源规则反量化还原近似浮点，再按目标规则重量化**（如 `Per-block FP8 → Per-channel INT8/INT4`，或 `MXFP4/NVFP4 → INT4`）。 | 反量化必须核对块尺寸、scale 乘除方向及 E8M0 不重复减 2；源格式已丢掉的信息无法找回。 |
+| **同时拿得到高精度浮点版与已量化版** | **优先用高精度浮点版**作为输入，并拿它做精度基线对照。 | 避免在已量化权重上做“二次量化”导致误差叠加。 |
+
+> **“先反量化再量化”在代码里有两种落法**：一种是**流式临时反量化**（逐分片在内存/显存中解码成 FP32、立刻重算目标 INT8/INT4 并写盘，省磁盘空间，仓库多数 `examples/` 脚本和 `w8a8_block_cast_channel.py` 采用这种方式）；另一种是**先完整导出 BF16 中间目录**（如 `--scheme FP8_TO_BF16`），多占一份浮点硬盘空间，但方便反复试多种量化方案，或先接入 `preprocess/` 做 QuaRot / SmoothQuant 浮点预处理。
+
+#### 第二步：一般我们用哪种量化方式？（海光场景默认选型）
+
+实际落地时，通常按**模型体量**和**精度要求**套下面这套默认优先级：
+
+| 典型场景 | 一般首选的量化方式 | 为什么这么选 |
+| --- | --- | --- |
+| **超大 MoE 模型**（百 B ～ 671B+，如 DeepSeek / GLM / Kimi / MiniMax / Qwen MoE） | **混合精度 `INT4 W4A8 + INT8 W8A8`**（路由专家逐通道对称 INT4 + 共享专家/Dense/常规 Attention 逐通道 INT8 + Router/Embedding/LM Head/Norm 留 BF16） | 路由专家占 90%+ 体积，压成 INT4 能大幅降卡并加速低并发 Decode；动态逐 token INT8 激活又能吃到 INT8 矩阵算力，关键小权重留 BF16 保住精度。 |
+| **中小模型 / Dense 稠密模型 / 高精度敏感业务** | **逐通道 `INT8 W8A8`**（若目标卡型原生支持高效 FP8 算子，可同步对照 `FP8 W8A8`） | 8-bit 相对 BF16 精度损失极小、纯权重体积直接减半，且能命中 8-bit 矩阵乘算子，性价比最稳。 |
+| **显存紧张，但想避免激活量化误差（或暂无 W4A8 算子）** | **`INT4 W4A16`**（权重 INT4、激活保持 BF16/FP16） | 只压权重不压激活，精度风险低于 W4A8；主要省显存和加速低并发 Decode，Prefill 仍按浮点算。 |
+
+选好目标位宽后，**算法上统一遵循“先简后繁”**：
+1. **先跑免校准基线**：优先用免校准的 **RTN**（如 `model_free_ptq` / `slimquant_ptq`）或 **MSE 裁剪搜索**，速度快、不吃校准显存，很多 8-bit 和大 MoE 场景直接就能达标；
+2. **掉点先查敏感层**：精度略差时先跑敏感度分析（`--analysis`），把最敏感的少数层加入 `ignore` 保留高精度（注意别拆散融合算子）；
+3. **仍不达标再升级算法**：按需在前面加 **`preprocess/` 等价变换**（`QuaRot` / `Flex Smooth` / `Flex AWQ-SSZ`），或改用带校准集的 **`GPTQ`**（`llmc_oneshot.py` / `utils/MoE-Quant/`）。
+
+> 打包契约（`compressed-tensors` int32 vs `SlimQuant` int8 `/16`）与目标引擎版本强绑定，具体命令行与核验步骤见 [第 4 章：新模型的量化接入](#new-model)。
+
+理解了这一整套原理与选型流程后，下面正式进入海光 `one-click-quant` 工具链，看看这些原理在真实大模型的源码里是如何一步步落地的。
 
 ---
 
